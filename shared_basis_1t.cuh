@@ -257,6 +257,94 @@ VRAMX_HD void reconstruct_shared_basis_macro_512x512(
     }
 }
 
+// Plain Symmetric 4-Bit (0.50 B/weight) Baseline for Equal-Bytes Comparisons
+// ============================================================================
+// Each 512x512 row stores 256 packed bytes (64 x uint32_t, 8 unsigned nibbles [1..15] mapped to
+// signed [-7..+7] via q - 8). Total tile payload = 131,072 B (0.50 B/weight, 256x a 512 B macro-slab).
+constexpr uint32_t VRAMX_Q4_BYTES_PER_TILE = (VRAMX_SB512_DIM * VRAMX_SB512_DIM) / 2u; // 131,072 B
+constexpr uint32_t VRAMX_Q4_U32_PER_ROW = VRAMX_SB512_DIM / 8u;                      // 64 words (256 B)
+constexpr uint32_t VRAMX_Q4_U32_PER_TILE = VRAMX_SB512_DIM * VRAMX_Q4_U32_PER_ROW;   // 32,768 words
+
+// Host/device plain symmetric 4-bit quantization of a full 512x512 matrix (131,072 B, 0.50 B/weight)
+// and an equal-bytes 512 B 4-bit block baseline (32x31 = 992 entries @ 4-bit = 496 B + 16 B header).
+VRAMX_HD void plain_int4_quantize_and_reconstruct_512x512(
+        const float* src_512x512,
+        uint32_t* dst_q4_u32,
+        float* out_scale,
+        float* dst_reconstructed,
+        float* dst_equal_512b_reconstructed) {
+    constexpr uint32_t N = VRAMX_SB512_DIM;
+    constexpr uint32_t U32_PER_ROW = N / 8u;
+    float max_abs = 0.0f;
+    for (uint32_t i = 0u; i < N * N; ++i) {
+        float av = src_512x512[i] >= 0.0f ? src_512x512[i] : -src_512x512[i];
+        if (av > max_abs) max_abs = av;
+    }
+    float scale = (max_abs > 1.0e-12f) ? (max_abs / 7.0f) : 1.0f;
+    *out_scale = scale;
+    float inv_s = 1.0f / scale;
+
+    for (uint32_t r = 0u; r < N; ++r) {
+        for (uint32_t w = 0u; w < U32_PER_ROW; ++w) {
+            uint32_t packed = 0u;
+            uint32_t row_base = r * N + w * 8u;
+            for (uint32_t nib = 0u; nib < 8u; ++nib) {
+                float scaled = src_512x512[row_base + nib] * inv_s;
+                int q = static_cast<int>(scaled >= 0.0f ? (scaled + 0.5f) : (scaled - 0.5f));
+                if (q < -7) q = -7;
+                if (q > 7) q = 7;
+                uint32_t uq = static_cast<uint32_t>(q + 8) & 0xFu;
+                packed |= (uq << (nib * 4u));
+                if (dst_reconstructed != nullptr) {
+                    dst_reconstructed[row_base + nib] = static_cast<float>(q) * scale;
+                }
+            }
+            dst_q4_u32[r * U32_PER_ROW + w] = packed;
+        }
+    }
+
+    // Equal-bytes 512 B 4-bit block baseline: keeps the densest 32x31 block (992 weights = 496 B + 16 B hdr)
+    if (dst_equal_512b_reconstructed != nullptr) {
+        for (uint32_t i = 0u; i < N * N; ++i) dst_equal_512b_reconstructed[i] = 0.0f;
+        uint32_t best_br = 0u, best_bc = 0u;
+        float best_e = -1.0f;
+        for (uint32_t br = 0u; br < 16u; ++br) {
+            for (uint32_t bc = 0u; bc < 16u; ++bc) {
+                float e = 0.0f;
+                for (uint32_t dr = 0u; dr < 32u; ++dr) {
+                    uint32_t r = br * 32u + dr;
+                    for (uint32_t dc = 0u; dc < 31u; ++dc) {
+                        float v = src_512x512[r * N + bc * 32u + dc];
+                        e += v * v;
+                    }
+                }
+                if (e > best_e) { best_e = e; best_br = br; best_bc = bc; }
+            }
+        }
+        float bmax = 0.0f;
+        for (uint32_t dr = 0u; dr < 32u; ++dr) {
+            uint32_t r = best_br * 32u + dr;
+            for (uint32_t dc = 0u; dc < 31u; ++dc) {
+                float v = src_512x512[r * N + best_bc * 32u + dc];
+                float av = v >= 0.0f ? v : -v;
+                if (av > bmax) bmax = av;
+            }
+        }
+        float bs = (bmax > 1.0e-12f) ? (bmax / 7.0f) : 1.0f;
+        for (uint32_t dr = 0u; dr < 32u; ++dr) {
+            uint32_t r = best_br * 32u + dr;
+            for (uint32_t dc = 0u; dc < 31u; ++dc) {
+                uint32_t idx = r * N + best_bc * 32u + dc;
+                float sc = src_512x512[idx] / bs;
+                int q = static_cast<int>(sc >= 0.0f ? (sc + 0.5f) : (sc - 0.5f));
+                if (q < -7) q = -7;
+                if (q > 7) q = 7;
+                dst_equal_512b_reconstructed[idx] = static_cast<float>(q) * bs;
+            }
+        }
+    }
+}
+
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
 
 // Warp-uniform allocator & Zone 2 writer for a 512-byte SharedBasisMacroSlab.
@@ -417,6 +505,61 @@ VRAMX_D bool shared_basis_gemv_512x512_warp(
     }
     __syncwarp(0xFFFFFFFFu);
     return true;
+}
+
+// CTA-parallel coalesced plain 4-bit GEMV over one full 512x512 tile (131,072 B).
+// All warps in the CTA (typically 8 warps = 256 threads) split the 512 rows evenly and fetch
+// 2 rows (512 B = 32 x uint4) per warp iteration with 16-lane row reductions.
+template <uint32_t MAX_M = 4u>
+VRAMX_D void plain_int4_gemv_512x512_cta(
+        const uint32_t* __restrict__ w_q4_packed,
+        float scale,
+        const float* smem_x,
+        float* smem_y,
+        uint32_t M,
+        bool accumulate = false) {
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t num_warps = blockDim.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t pair_row = lane >> 4;   // 0 or 1 (two rows fetched concurrently per warp step)
+    uint32_t col_blk = lane & 15u;   // 0..15 (16 x 32 cols = 512 cols across row)
+    uint32_t col_base = col_blk * 32u;
+
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(w_q4_packed);
+    for (uint32_t r0 = wib * 2u; r0 < VRAMX_SB512_DIM; r0 += num_warps * 2u) {
+        // 32 lanes fetch 2 contiguous rows (512 B) in one coalesced transaction
+        uint4 pack = w_u4[(r0 >> 1) * 32u + lane];
+        uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+
+        for (uint32_t m = 0u; m < M; ++m) {
+            uint32_t x_off = m * VRAMX_SB512_DIM + col_base;
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint32_t w_i = 0u; w_i < 4u; ++w_i) {
+                uint32_t u = words[w_i];
+                uint32_t c0 = x_off + w_i * 8u;
+                #pragma unroll
+                for (uint32_t nib = 0u; nib < 8u; ++nib) {
+                    int q = static_cast<int>((u >> (nib * 4u)) & 0xFu) - 8;
+                    sum += static_cast<float>(q) * smem_x[c0 + nib];
+                }
+            }
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                sum += __shfl_xor_sync(0xFFFFFFFFu, sum, off);
+            }
+            if (col_blk == 0u) {
+                uint32_t row = r0 + pair_row;
+                float val = scale * sum;
+                if (accumulate) {
+                    smem_y[m * VRAMX_SB512_DIM + row] += val;
+                } else {
+                    smem_y[m * VRAMX_SB512_DIM + row] = val;
+                }
+            }
+        }
+    }
+    __syncthreads();
 }
 
 #endif // __CUDACC__ || __CUDACC_RTC__

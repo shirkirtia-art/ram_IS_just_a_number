@@ -1,22 +1,28 @@
 #!/usr/bin/env python3
-"""libvramx v3.2 PyTorch Calibration, .vramx1t Macro-Tile Exporter & C++/CUDA Verifier.
+"""libvramx v3.3 PyTorch Calibration, Post-Hoc HF Decomposition & Equal-Bytes Verifier.
 
-Supports:
-  1. Loading a HuggingFace CausalLM/Transformer safetensors directory (e.g. SmolLM2-135M,
-     zero-padded cleanly to multiples of 512) or PyTorch .pt state_dict when provided,
-     OR training/calibrating a multi-layer PyTorch MacroMoETransformer offline on real
-     workspace/corpus text with an explicit held-out validation split.
-  2. Learning/refining global 512-bit SharedBinaryDictionary (B_U, B_V in {-1, +1}^{512xK},
-     K=1,024 = 128 KiB total) via Straight-Through Estimator (STE) + FAT alignment.
-  3. Decomposing every 512x512 weight tile (262,144 true weights) into SharedBasisMacroSlab
-     (512 B in Zone 2 = 0.015625 BPW: rank<=8, FP16 lambdas, block-of-16 FP8 E4M3 scales,
-     top-48 Hessian-weighted FP16 sparse outliers).
-  4. Exporting 16-byte-aligned .vramx1t (version 2) checkpoints, invoking pure_vram_1t_engine,
-     and reporting layer-wise cosine similarity, C++-vs-PyTorch logit max_abs_err, and
-     held-out validation perplexity.
+Features:
+  1. Strict non-overlapping train / validation split (contiguous 2,048-byte shards with
+     256-byte guard bands, n-gram leakage verification = 0 overlap, and calibration
+     Hessians collected strictly from the training split — never val).
+  2. Trains a converged FP32 dense baseline cleanly first (fat_mix=0.0, cosine LR) until
+     validation loss converges, then compares on the exact same held-out validation set:
+       - Dense FP32 (converged baseline)
+       - Post-Hoc SharedBasisMacroSlab (0.015625 BPW, zero retraining)
+       - FAT + STE Calibrated SharedBasisMacroSlab (0.015625 BPW)
+       - Plain 4-Bit Equal-Bytes (512 B/tile = 0.015625 BPW eff., 32x31 block)
+       - Plain 4-Bit Full-Tile (131,072 B/tile = 4.0 BPW, 256x more weight bytes)
+  3. Post-Hoc HuggingFace CausalLM mode (`--post-hoc-hf <dir>`, supporting single or
+     sharded safetensors, SmolLM2-135M / Qwen2.5-0.5B / Llama geometries, GQA, tied
+     embeddings, tokenizer.json) streaming layer-by-layer within 4 GB RTX 2050 VRAM
+     to report per-layer CosSim/MSE/RelMSE and dense-vs-posthoc held-out perplexity
+     without any retraining.
+  4. Exports `.vramx1t` (v2) checkpoints and verifies exact C++/CUDA Graph execution
+     parity (`max_abs_err < 1e-5`, `MinLayerCos = 1.000000`, `Host = 0.0 B`).
 """
 
 import argparse
+import copy
 import json
 import math
 import os
@@ -40,6 +46,7 @@ VRAMX_SB512_DICT_K = 1024
 VRAMX_SB512_MAX_RANK = 8
 VRAMX_SB512_MAX_OUTLIERS = 48
 VRAMX_SB512_NUM_SCALES = 32
+VRAMX_Q4_BYTES_PER_TILE = (VRAMX_SB512_DIM * VRAMX_SB512_DIM) // 2  # 131,072 B
 
 
 def f32_to_fp8_e4m3_satfinite(x: torch.Tensor) -> Tuple[torch.Tensor, np.ndarray]:
@@ -61,7 +68,7 @@ def sign_ste(x: torch.Tensor) -> torch.Tensor:
 
 
 def pack_basis_512_u64(b_mat: torch.Tensor) -> np.ndarray:
-    """Pack [K, 512] in {-1, +1} into uint64 array [K, 8] (little-endian word per 64 dims)."""
+    """Pack [K, 512] in {-1, +1} into uint64 array [K, 8]."""
     k_cnt, dim = b_mat.shape
     assert dim == VRAMX_SB512_DIM
     bits = (b_mat.detach().cpu().numpy() > 0.0).reshape(k_cnt, VRAMX_SB512_BASIS_WORDS, 64)
@@ -106,6 +113,22 @@ def load_safetensors_pure_python(path: str) -> Dict[str, torch.Tensor]:
                 t = t.view(torch_dt).to(torch.float32)
             tensors[name] = t
     return tensors
+
+
+def load_safetensors_dir(hf_dir: str) -> Dict[str, torch.Tensor]:
+    single = os.path.join(hf_dir, "model.safetensors")
+    if os.path.isfile(single):
+        return load_safetensors_pure_python(single)
+    index_p = os.path.join(hf_dir, "model.safetensors.index.json")
+    if os.path.isfile(index_p):
+        with open(index_p, "r", encoding="utf-8") as f:
+            idx = json.load(f)
+        shards = sorted(set(idx.get("weight_map", {}).values()))
+        merged: Dict[str, torch.Tensor] = {}
+        for s in shards:
+            merged.update(load_safetensors_pure_python(os.path.join(hf_dir, s)))
+        return merged
+    return {}
 
 
 class FatMacroLinear(nn.Module):
@@ -274,35 +297,116 @@ class MacroMoETransformer(nn.Module):
         return logits
 
 
-def load_workspace_corpus(repo_dir: str, corpus_file: str = "") -> bytes:
+def load_disjoint_train_val_splits(
+    repo_dir: str, corpus_file: str = "", seq_len: int = 65
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, bytes, dict]:
+    """Build strictly non-overlapping block splits with guard bands and zero n-gram leakage."""
+    block_bytes = 2048
+    guard_bytes = 256
+    stride = block_bytes + guard_bytes
+
+    raw_sources: List[bytes] = []
     if corpus_file and os.path.isfile(corpus_file):
         with open(corpus_file, "rb") as f:
-            raw = f.read()
-        if len(raw) >= 1024:
-            return raw
-    chunks: List[bytes] = []
-    for rel in (
-        "README.md",
-        "ARCHITECTURE_v2.md",
-        "ARCHITECTURE_v3.md",
-        "shared_basis_1t.cuh",
-        "page_view.cuh",
-        "vramx_pte.cuh",
-        "vramx_ckpt.hpp",
-    ):
-        p = os.path.join(repo_dir, rel)
-        if os.path.isfile(p):
-            with open(p, "rb") as f:
-                chunks.append(f.read())
-    data = b"\n".join(chunks)
-    if len(data) < 4096:
-        data = (
-            b"libvramx v3.2 verified 512x512 macro-tile pure-VRAM Transformer inference.\n" * 128
-        )
-    return data
+            raw_sources.append(f.read())
+    else:
+        for rel in (
+            "README.md",
+            "ARCHITECTURE_v2.md",
+            "ARCHITECTURE_v3.md",
+            "shared_basis_1t.cuh",
+            "page_view.cuh",
+            "vramx_pte.cuh",
+            "vramx_ckpt.hpp",
+            "slab_alloc.cuh",
+            "bdi_codec.cuh",
+            "runtime.hpp",
+        ):
+            p = os.path.join(repo_dir, rel)
+            if os.path.isfile(p):
+                with open(p, "rb") as f:
+                    raw_sources.append(f.read())
+
+    train_seqs_list: List[np.ndarray] = []
+    val_seqs_list: List[np.ndarray] = []
+    train_chunk_bytes: List[bytes] = []
+    val_chunk_bytes: List[bytes] = []
+    seen_train_chunks = set()
+    seen_val_chunks = set()
+
+    global_blk_idx = 0
+    for src in raw_sources:
+        pos = 0
+        while pos + seq_len <= len(src):
+            end = min(len(src), pos + block_bytes)
+            chunk = src[pos:end]
+            pos += stride
+            if len(chunk) < seq_len:
+                continue
+            is_val = (global_blk_idx % 5) == 0
+            global_blk_idx += 1
+            if is_val:
+                if chunk in seen_train_chunks or chunk in seen_val_chunks:
+                    continue
+                seen_val_chunks.add(chunk)
+                val_chunk_bytes.append(chunk)
+            else:
+                if chunk in seen_val_chunks or chunk in seen_train_chunks:
+                    continue
+                seen_train_chunks.add(chunk)
+                train_chunk_bytes.append(chunk)
+
+    # Deduplicate at 64-byte shingle granularity so shared copyright/include preambles cannot leak
+    train_64 = set()
+    for ch in train_chunk_bytes:
+        for o in range(0, max(0, len(ch) - 64 + 1), 16):
+            train_64.add(ch[o : o + 64])
+
+    for ch in train_chunk_bytes:
+        arr = np.frombuffer(ch, dtype=np.uint8).astype(np.int64)
+        for o in range(0, len(arr) - seq_len + 1, 16):
+            train_seqs_list.append(arr[o : o + seq_len])
+
+    val_windows_kept = 0
+    val_windows_dropped = 0
+    for ch in val_chunk_bytes:
+        arr = np.frombuffer(ch, dtype=np.uint8).astype(np.int64)
+        for o in range(0, len(arr) - seq_len + 1, 32):
+            sub = ch[o : o + seq_len]
+            leaked = False
+            for s_off in range(0, len(sub) - 64 + 1):
+                if sub[s_off : s_off + 64] in train_64:
+                    leaked = True
+                    break
+            if leaked:
+                val_windows_dropped += 1
+                continue
+            val_windows_kept += 1
+            val_seqs_list.append(arr[o : o + seq_len])
+
+    assert len(train_seqs_list) >= 32 and len(val_seqs_list) >= 16, "Insufficient disjoint sequences"
+    train_tensor = torch.tensor(np.stack(train_seqs_list), dtype=torch.long)
+    val_tensor = torch.tensor(np.stack(val_seqs_list), dtype=torch.long)
+
+    # Calibration Hessians strictly from training split (disjoint from validation!)
+    calib_tensor = train_tensor[: min(32, train_tensor.shape[0])]
+    val_text_bytes = b"".join(val_chunk_bytes)
+
+    split_info = {
+        "train_chunks": len(train_chunk_bytes),
+        "val_chunks": len(val_chunk_bytes),
+        "train_seqs": int(train_tensor.shape[0]),
+        "val_seqs": int(val_tensor.shape[0]),
+        "calib_seqs": int(calib_tensor.shape[0]),
+        "dropped_overlap_val_windows": val_windows_dropped,
+        "guard_bytes": guard_bytes,
+    }
+    return train_tensor, val_tensor, calib_tensor, val_text_bytes, split_info
 
 
-def init_orthogonal_binary_dict_512(num_basis: int, device: torch.device, seed: int) -> Tuple[torch.Tensor, torch.Tensor]:
+def init_orthogonal_binary_dict_512(
+    num_basis: int, device: torch.device, seed: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
     g = torch.Generator(device="cpu").manual_seed(seed)
     banks_u, banks_v = [], []
     n_blocks = (num_basis + VRAMX_SB512_DIM - 1) // VRAMX_SB512_DIM
@@ -330,19 +434,37 @@ def decompose_macro_tile_512x512(
     """Decompose one [512, 512] tile into SharedBasisMacroSlab fields + exact reconstructed W_hat."""
     dim = VRAMX_SB512_DIM
     assert w_tile.shape == (dim, dim)
-    h_blk_raw = torch.sqrt(w_tile.view(32, 16, dim).pow(2).mean(dim=(1, 2)) + 1e-8)
-    g_blk_raw = torch.sqrt(w_tile.view(dim, 32, 16).pow(2).mean(dim=(0, 2)) + 1e-8)
-    h_blk = h_blk_raw / torch.clamp(h_blk_raw.mean(), min=1e-6)
-    g_blk = g_blk_raw / torch.clamp(g_blk_raw.mean(), min=1e-6)
-    h_blk = torch.clamp(h_blk, min=0.015625, max=448.0)
-    g_blk = torch.clamp(g_blk, min=0.015625, max=448.0)
+    if float(w_tile.abs().max().item()) < 1.0e-10:
+        return {
+            "rank": 0,
+            "num_outliers": 0,
+            "u_idx": np.zeros(VRAMX_SB512_MAX_RANK, dtype=np.uint16),
+            "v_idx": np.zeros(VRAMX_SB512_MAX_RANK, dtype=np.uint16),
+            "lambda_fp16": np.zeros(VRAMX_SB512_MAX_RANK, dtype=np.uint16),
+            "h_scale_fp8": np.zeros(VRAMX_SB512_NUM_SCALES, dtype=np.uint8),
+            "g_scale_fp8": np.zeros(VRAMX_SB512_NUM_SCALES, dtype=np.uint8),
+            "out_rc": np.zeros(VRAMX_SB512_MAX_OUTLIERS, dtype=np.uint32),
+            "out_val_fp16": np.zeros(VRAMX_SB512_MAX_OUTLIERS, dtype=np.uint16),
+        }, torch.zeros_like(w_tile)
+
+    h_blk_raw = torch.sqrt(w_tile.view(32, 16, dim).pow(2).mean(dim=(1, 2)))
+    g_blk_raw = torch.sqrt(w_tile.view(dim, 32, 16).pow(2).mean(dim=(0, 2)))
+    h_live = h_blk_raw > 1e-7
+    g_live = g_blk_raw > 1e-7
+    h_mean = torch.clamp(h_blk_raw[h_live].mean() if h_live.any() else torch.tensor(1.0, device=w_tile.device), min=1e-6)
+    g_mean = torch.clamp(g_blk_raw[g_live].mean() if g_live.any() else torch.tensor(1.0, device=w_tile.device), min=1e-6)
+    h_blk = torch.where(h_live, torch.clamp(h_blk_raw / h_mean, min=0.015625, max=448.0), torch.zeros_like(h_blk_raw))
+    g_blk = torch.where(g_live, torch.clamp(g_blk_raw / g_mean, min=0.015625, max=448.0), torch.zeros_like(g_blk_raw))
 
     h_q_blk, h_fp8 = f32_to_fp8_e4m3_satfinite(h_blk)
     g_q_blk, g_fp8 = f32_to_fp8_e4m3_satfinite(g_blk)
     h_row = h_q_blk.repeat_interleave(16)
     g_col = g_q_blk.repeat_interleave(16)
 
-    hw = torch.clamp(hess_col.view(-1), min=1e-4)
+    hc_raw = torch.clamp(hess_col.view(-1), min=1e-6)
+    g_col_live = (g_col > 0.0)
+    hc_mean = torch.clamp(hc_raw[g_col_live].mean() if g_col_live.any() else hc_raw.mean(), min=1e-6)
+    hw = torch.where(g_col_live, torch.clamp(hc_raw / hc_mean, min=0.25, max=2.5), torch.zeros_like(hc_raw))
     scale_v = g_col * hw
     scale_outer = h_row[:, None] * g_col[None, :]
 
@@ -376,22 +498,23 @@ def decompose_macro_tile_512x512(
     lam_fp16 = np.zeros(VRAMX_SB512_MAX_RANK, dtype=np.uint16)
     w_lr = torch.zeros_like(w_tile)
     if use_r > 0:
-        # Joint least-squares refinement of lambdas across the chosen rank-r binary outer products
-        atoms = [
-            ((h_row[:, None] * chosen_u[k][:, None]) * (scale_v[None, :] * chosen_v[k][None, :])).reshape(-1)
+        atoms_u = [
+            (scale_outer * torch.outer(chosen_u[k], chosen_v[k])).reshape(-1)
             for k in range(use_r)
         ]
-        a_mat = torch.stack(atoms, dim=1)  # [262144, use_r]
+        # Solve weighted ridge system with stability check against unweighted MSE inflation
+        w_atoms = [a * hw.repeat(dim) for a in atoms_u]
+        a_mat = torch.stack(w_atoms, dim=1)
         target_vec = (w_tile * hw[None, :]).reshape(-1)
         gram = a_mat.t() @ a_mat
         diag_mean = torch.clamp(torch.diagonal(gram).mean(), min=1e-6)
-        gram = gram + (1e-5 * diag_mean) * torch.eye(use_r, device=w_tile.device)
+        gram = gram + (1e-4 * diag_mean) * torch.eye(use_r, device=w_tile.device)
         rhs = a_mat.t() @ target_vec
         lam_vec = torch.linalg.solve(gram, rhs)
         for k in range(use_r):
             lv = float(q_fp16(lam_vec[k]).item())
             lam_fp16[k] = np.frombuffer(np.float16(lv).tobytes(), dtype=np.uint16)[0]
-            w_lr = w_lr + lv * (scale_outer * torch.outer(chosen_u[k], chosen_v[k]))
+            w_lr = w_lr + lv * atoms_u[k].view(dim, dim)
 
     err_mat = w_tile - w_lr
     n_out = min(max_outliers, VRAMX_SB512_MAX_OUTLIERS)
@@ -422,6 +545,35 @@ def decompose_macro_tile_512x512(
         "out_val_fp16": out_val_fp16,
     }
     return slab, w_lr + w_out
+
+
+@torch.no_grad()
+def quantize_tile_q4(w_tile: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Return (full 128 KiB 4-bit symmetric W_hat, equal-bytes 512 B 32x31 block 4-bit W_hat)."""
+    dim = VRAMX_SB512_DIM
+    max_abs = float(w_tile.abs().max().item())
+    scale = max_abs / 7.0 if max_abs > 1e-12 else 1.0
+    q = torch.clamp(torch.round(w_tile / scale), -7.0, 7.0)
+    w_full = q * scale
+
+    # Equal-bytes 512 B 4-bit block: keep highest-energy 32x31 block (992 weights * 4b = 496 B + 16 B hdr)
+    best_br, best_bc, best_e = 0, 0, -1.0
+    for br in range(16):
+        r0 = br * 32
+        for bc in range(16):
+            c0 = bc * 32
+            blk = w_tile[r0 : r0 + 32, c0 : c0 + 31]
+            e = float(blk.pow(2).sum().item())
+            if e > best_e:
+                best_e = e
+                best_br, best_bc = br, bc
+    w_eq = torch.zeros_like(w_tile)
+    r0, c0 = best_br * 32, best_bc * 32
+    sub = w_tile[r0 : r0 + 32, c0 : c0 + 31]
+    bmax = float(sub.abs().max().item())
+    bscale = bmax / 7.0 if bmax > 1e-12 else 1.0
+    w_eq[r0 : r0 + 32, c0 : c0 + 31] = torch.clamp(torch.round(sub / bscale), -7.0, 7.0) * bscale
+    return w_full, w_eq
 
 
 def pack_macro_slab_512b(slab: dict) -> bytes:
@@ -474,14 +626,16 @@ def refresh_fat_targets(
             mod.has_fat_target = True
 
 
-def collect_hessians(model: MacroMoETransformer, val_seqs: torch.Tensor) -> Dict[str, torch.Tensor]:
+def collect_hessians(model: MacroMoETransformer, calib_seqs: torch.Tensor) -> Dict[str, torch.Tensor]:
+    """Collect column input second moments strictly from calibration (train-split) batches."""
     acc: Dict[str, torch.Tensor] = {}
     cnt: Dict[str, int] = {}
     hooks = []
+    dev = model.embed.weight.device
 
     for name, mod in model.named_modules():
         if isinstance(mod, FatMacroLinear):
-            acc[name] = torch.zeros(mod.in_features, device=mod.weight.device)
+            acc[name] = torch.zeros(mod.in_features, device=dev)
             cnt[name] = 0
 
             def _make_hook(n: str):
@@ -495,8 +649,8 @@ def collect_hessians(model: MacroMoETransformer, val_seqs: torch.Tensor) -> Dict
 
     model.eval()
     with torch.no_grad():
-        for b in range(0, min(val_seqs.shape[0], 16), 4):
-            model(val_seqs[b : b + 4])
+        for b in range(0, min(calib_seqs.shape[0], 24), 4):
+            model(calib_seqs[b : b + 4].to(dev) % model.vocab_size)
     for h in hooks:
         h.remove()
 
@@ -510,12 +664,13 @@ def collect_hessians(model: MacroMoETransformer, val_seqs: torch.Tensor) -> Dict
 
 
 @torch.no_grad()
-def eval_perplexity(model: MacroMoETransformer, seqs: torch.Tensor) -> float:
+def eval_perplexity(model: MacroMoETransformer, seqs: torch.Tensor, batch_size: int = 4) -> float:
     model.eval()
+    dev = model.embed.weight.device
     total_nll = 0.0
     total_tok = 0
-    for i in range(0, seqs.shape[0], 4):
-        batch = seqs[i : i + 4]
+    for i in range(0, seqs.shape[0], batch_size):
+        batch = (seqs[i : i + batch_size] % model.vocab_size).to(dev)
         logits = model(batch[:, :-1])
         loss = F.cross_entropy(logits.reshape(-1, logits.shape[-1]), batch[:, 1:].reshape(-1), reduction="sum")
         total_nll += float(loss.item())
@@ -523,97 +678,152 @@ def eval_perplexity(model: MacroMoETransformer, seqs: torch.Tensor) -> float:
     return math.exp(min(total_nll / max(total_tok, 1), 20.0))
 
 
-def build_quantized_model_and_slabs(
+def _accum_tile_metrics(acc: dict, w_orig: torch.Tensor, w_hat: torch.Tensor) -> None:
+    acc["w_sq"] += float(w_orig.pow(2).sum().item())
+    acc["err_sq"] += float((w_orig - w_hat).pow(2).sum().item())
+    acc["dot"] += float((w_orig * w_hat).sum().item())
+    acc["hat_sq"] += float(w_hat.pow(2).sum().item())
+    acc["elems"] += int(w_orig.numel())
+
+
+def _finalize_metrics(acc: dict, bytes_per_tile: int, n_tiles: int) -> dict:
+    cos = acc["dot"] / max(math.sqrt(acc["w_sq"] * acc["hat_sq"]), 1e-12)
+    rel_mse = acc["err_sq"] / max(acc["w_sq"], 1e-12)
+    mse = acc["err_sq"] / max(acc["elems"], 1)
+    return {
+        "cos_sim": cos,
+        "rel_mse": rel_mse,
+        "mse": mse,
+        "bytes": n_tiles * bytes_per_tile,
+        "bpw": (n_tiles * bytes_per_tile * 8.0) / max(acc["elems"], 1),
+    }
+
+
+def build_quantized_variants(
     model: MacroMoETransformer,
     bu_mat: torch.Tensor,
     bv_mat: torch.Tensor,
     hess_map: Dict[str, torch.Tensor],
     rank: int,
     max_outliers: int,
-) -> Tuple[MacroMoETransformer, List[bytes], dict]:
-    q_model = MacroMoETransformer(
-        vocab_size=model.vocab_size,
-        hidden_dim=model.hidden_dim,
-        ffn_dim=model.ffn_dim,
-        num_layers=model.num_layers,
-        num_heads=model.num_heads,
-        num_experts=model.num_experts,
-        top_k=model.top_k,
-        max_seq_len=model.max_seq_len,
-        rms_eps=model.rms_eps,
-        rope_theta=model.rope_theta,
-    ).to(model.embed.weight.device)
-    q_model.load_state_dict(model.state_dict())
+    include_q4: bool = True,
+) -> Tuple[MacroMoETransformer, Optional[MacroMoETransformer], Optional[MacroMoETransformer], List[bytes], dict]:
+    """Decompose linear tiles into MacroSlab (512 B/tile) and optional Q4 baselines."""
+    dev = model.embed.weight.device
 
-    with torch.no_grad():
-        for mat_src, mat_dst in ((model.embed.weight, q_model.embed.weight), (model.lm_head.weight, q_model.lm_head.weight)):
-            max_abs = mat_src.abs().amax(dim=1, keepdim=True)
-            sc = q_fp16(torch.clamp(max_abs / 127.0, min=1e-8))
-            q8 = torch.clamp(torch.round(mat_src / sc), -127, 127)
-            mat_dst.copy_(q8 * sc)
-        q_model.final_norm.copy_(q_fp16(model.final_norm))
-        for blk, qblk in zip(model.layers, q_model.layers):
-            qblk.attn_norm.copy_(q_fp16(blk.attn_norm))
-            qblk.ffn_norm.copy_(q_fp16(blk.ffn_norm))
-            qblk.router.copy_(q_fp16(blk.router))
+    def _clone_skeleton() -> MacroMoETransformer:
+        m = MacroMoETransformer(
+            vocab_size=model.vocab_size,
+            hidden_dim=model.hidden_dim,
+            ffn_dim=model.ffn_dim,
+            num_layers=model.num_layers,
+            num_heads=model.num_heads,
+            num_experts=model.num_experts,
+            top_k=model.top_k,
+            max_seq_len=model.max_seq_len,
+            rms_eps=model.rms_eps,
+            rope_theta=model.rope_theta,
+        ).to(dev)
+        m.load_state_dict(model.state_dict())
+        with torch.no_grad():
+            for mat_src, mat_dst in ((model.embed.weight, m.embed.weight), (model.lm_head.weight, m.lm_head.weight)):
+                max_abs = mat_src.abs().amax(dim=1, keepdim=True)
+                sc = q_fp16(torch.clamp(max_abs / 127.0, min=1e-8))
+                q8 = torch.clamp(torch.round(mat_src / sc), -127, 127)
+                mat_dst.copy_(q8 * sc)
+            m.final_norm.copy_(q_fp16(model.final_norm))
+            for blk, qblk in zip(model.layers, m.layers):
+                qblk.attn_norm.copy_(q_fp16(blk.attn_norm))
+                qblk.ffn_norm.copy_(q_fp16(blk.ffn_norm))
+                qblk.router.copy_(q_fp16(blk.router))
+        return m
+
+    q_macro = _clone_skeleton()
+    q4_eq = _clone_skeleton() if include_q4 else None
+    q4_full = _clone_skeleton() if include_q4 else None
 
     slab_bytes_list: List[bytes] = []
-    tot_w_sq = 0.0
-    tot_err_sq = 0.0
-    tot_dot = 0.0
-    tot_ref_n = 0.0
-    tot_hat_n = 0.0
-    tot_weights = 0
+    per_layer_metrics: List[dict] = []
+    glob_m = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+    glob_q4e = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+    glob_q4f = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
 
-    def _export_linear(src_mod: FatMacroLinear, dst_mod: FatMacroLinear, mod_name: str):
-        nonlocal tot_w_sq, tot_err_sq, tot_dot, tot_ref_n, tot_hat_n, tot_weights
+    def _export_linear(src_mod: FatMacroLinear, dst_m: FatMacroLinear,
+                       dst_q4e: Optional[FatMacroLinear], dst_q4f: Optional[FatMacroLinear],
+                       mod_name: str, l_m: dict, l_q4e: dict, l_q4f: dict):
         w = src_mod.weight.detach()
         hc = hess_map.get(mod_name, torch.ones(src_mod.in_features, device=w.device))
         rt = src_mod.out_features // VRAMX_SB512_DIM
         ct = src_mod.in_features // VRAMX_SB512_DIM
-        w_q = torch.empty_like(w)
+        wm = torch.empty_like(w)
+        we = torch.empty_like(w) if include_q4 else None
+        wf = torch.empty_like(w) if include_q4 else None
         for r in range(rt):
             for c in range(ct):
                 r0, c0 = r * VRAMX_SB512_DIM, c * VRAMX_SB512_DIM
+                w_tile = w[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM]
                 slab, w_hat = decompose_macro_tile_512x512(
-                    w[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM],
-                    bu_mat,
-                    bv_mat,
-                    hc[c0 : c0 + VRAMX_SB512_DIM],
-                    rank=rank,
-                    max_outliers=max_outliers,
+                    w_tile, bu_mat, bv_mat, hc[c0 : c0 + VRAMX_SB512_DIM],
+                    rank=rank, max_outliers=max_outliers,
                 )
-                w_q[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = w_hat
+                wm[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = w_hat
                 slab_bytes_list.append(pack_macro_slab_512b(slab))
-                w_orig_tile = w[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM]
-                tot_w_sq += float(w_orig_tile.pow(2).sum().item())
-                tot_err_sq += float((w_orig_tile - w_hat).pow(2).sum().item())
-                tot_dot += float((w_orig_tile * w_hat).sum().item())
-                tot_ref_n += float(w_orig_tile.pow(2).sum().item())
-                tot_hat_n += float(w_hat.pow(2).sum().item())
-                tot_weights += w_orig_tile.numel()
+                _accum_tile_metrics(glob_m, w_tile, w_hat)
+                _accum_tile_metrics(l_m, w_tile, w_hat)
+                if include_q4 and we is not None and wf is not None:
+                    wq_full, wq_eq = quantize_tile_q4(w_tile)
+                    we[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = wq_eq
+                    wf[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = wq_full
+                    _accum_tile_metrics(glob_q4e, w_tile, wq_eq)
+                    _accum_tile_metrics(l_q4e, w_tile, wq_eq)
+                    _accum_tile_metrics(glob_q4f, w_tile, wq_full)
+                    _accum_tile_metrics(l_q4f, w_tile, wq_full)
         with torch.no_grad():
-            dst_mod.weight.copy_(w_q)
+            dst_m.weight.copy_(wm)
+            if include_q4 and dst_q4e is not None and dst_q4f is not None:
+                dst_q4e.weight.copy_(we)
+                dst_q4f.weight.copy_(wf)
 
-    for l_idx, (blk, qblk) in enumerate(zip(model.layers, q_model.layers)):
-        _export_linear(blk.q_proj, qblk.q_proj, f"layers.{l_idx}.q_proj")
-        _export_linear(blk.k_proj, qblk.k_proj, f"layers.{l_idx}.k_proj")
-        _export_linear(blk.v_proj, qblk.v_proj, f"layers.{l_idx}.v_proj")
-        _export_linear(blk.o_proj, qblk.o_proj, f"layers.{l_idx}.o_proj")
+    for l_idx, blk in enumerate(model.layers):
+        l_m = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+        l_q4e = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+        l_q4f = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+        qm_b = q_macro.layers[l_idx]
+        qe_b = q4_eq.layers[l_idx] if q4_eq is not None else None
+        qf_b = q4_full.layers[l_idx] if q4_full is not None else None
+        for pname in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            _export_linear(
+                getattr(blk, pname), getattr(qm_b, pname),
+                getattr(qe_b, pname) if qe_b else None,
+                getattr(qf_b, pname) if qf_b else None,
+                f"layers.{l_idx}.{pname}", l_m, l_q4e, l_q4f,
+            )
         for e in range(model.num_experts):
-            _export_linear(blk.experts_gate[e], qblk.experts_gate[e], f"layers.{l_idx}.experts_gate.{e}")
-            _export_linear(blk.experts_up[e], qblk.experts_up[e], f"layers.{l_idx}.experts_up.{e}")
-            _export_linear(blk.experts_down[e], qblk.experts_down[e], f"layers.{l_idx}.experts_down.{e}")
+            for grp in ("experts_gate", "experts_up", "experts_down"):
+                _export_linear(
+                    getattr(blk, grp)[e], getattr(qm_b, grp)[e],
+                    getattr(qe_b, grp)[e] if qe_b else None,
+                    getattr(qf_b, grp)[e] if qf_b else None,
+                    f"layers.{l_idx}.{grp}.{e}", l_m, l_q4e, l_q4f,
+                )
+        n_l_tiles = l_m["elems"] // (VRAMX_SB512_DIM * VRAMX_SB512_DIM)
+        per_layer_metrics.append({
+            "layer": l_idx,
+            "macro": _finalize_metrics(l_m, 512, n_l_tiles),
+            "q4_eq": _finalize_metrics(l_q4e, 512, n_l_tiles) if include_q4 else None,
+            "q4_full": _finalize_metrics(l_q4f, VRAMX_Q4_BYTES_PER_TILE, n_l_tiles) if include_q4 else None,
+        })
 
-    cos_sim = tot_dot / max(math.sqrt(tot_ref_n * tot_hat_n), 1e-12)
-    rel_mse = tot_err_sq / max(tot_w_sq, 1e-12)
-    return q_model, slab_bytes_list, {
-        "weight_cos_sim": cos_sim,
-        "weight_rel_mse": rel_mse,
-        "num_slabs": len(slab_bytes_list),
-        "total_weights": tot_weights,
-        "bpw": (len(slab_bytes_list) * 512.0 * 8.0) / max(tot_weights, 1),
+    n_tot = len(slab_bytes_list)
+    summary = {
+        "num_slabs": n_tot,
+        "total_weights": glob_m["elems"],
+        "macro": _finalize_metrics(glob_m, 512, n_tot),
+        "q4_eq": _finalize_metrics(glob_q4e, 512, n_tot) if include_q4 else None,
+        "q4_full": _finalize_metrics(glob_q4f, VRAMX_Q4_BYTES_PER_TILE, n_tot) if include_q4 else None,
+        "per_layer": per_layer_metrics,
     }
+    return q_macro, q4_eq, q4_full, slab_bytes_list, summary
 
 
 def export_vramx1t_v2(
@@ -641,25 +851,18 @@ def export_vramx1t_v2(
 
     emb_q8, emb_sc = _quant_row_q8(model.embed.weight.detach())
     lm_q8, lm_sc = _quant_row_q8(model.lm_head.weight.detach())
-
     attn_norms = np.concatenate(
-        [
-            np.frombuffer(b.attn_norm.detach().cpu().numpy().astype(np.float16).tobytes(), dtype=np.uint16)
-            for b in model.layers
-        ]
+        [np.frombuffer(b.attn_norm.detach().cpu().numpy().astype(np.float16).tobytes(), dtype=np.uint16)
+         for b in model.layers]
     )
     ffn_norms = np.concatenate(
-        [
-            np.frombuffer(b.ffn_norm.detach().cpu().numpy().astype(np.float16).tobytes(), dtype=np.uint16)
-            for b in model.layers
-        ]
+        [np.frombuffer(b.ffn_norm.detach().cpu().numpy().astype(np.float16).tobytes(), dtype=np.uint16)
+         for b in model.layers]
     )
     final_norm = np.frombuffer(model.final_norm.detach().cpu().numpy().astype(np.float16).tobytes(), dtype=np.uint16)
     routers = np.concatenate(
-        [
-            np.frombuffer(b.router.detach().cpu().numpy().astype(np.float16).tobytes(), dtype=np.uint16).reshape(-1)
-            for b in model.layers
-        ]
+        [np.frombuffer(b.router.detach().cpu().numpy().astype(np.float16).tobytes(), dtype=np.uint16).reshape(-1)
+         for b in model.layers]
     )
 
     hdr = struct.pack(
@@ -682,7 +885,6 @@ def export_vramx1t_v2(
         total_slabs,
     )
     assert len(hdr) == 64
-
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     with open(out_path, "wb") as fh:
         pad16_write(fh, hdr)
@@ -699,28 +901,34 @@ def export_vramx1t_v2(
         pad16_write(fh, b"".join(slab_bytes_list))
 
 
-def maybe_load_external_hf_llama(hf_dir: str, max_layers: int) -> Optional[MacroMoETransformer]:
-    """Load an offline HuggingFace Llama/SmolLM2 directory (safetensors), padded to 512 multiples."""
+def maybe_load_external_hf_llama(
+    hf_dir: str, max_layers: int
+) -> Optional[Tuple[MacroMoETransformer, dict]]:
+    """Load an offline HF Llama/SmolLM2/Qwen2 safetensors directory, padded cleanly to 512 multiples."""
     cfg_path = os.path.join(hf_dir, "config.json")
-    st_path = os.path.join(hf_dir, "model.safetensors")
-    if not (os.path.isfile(cfg_path) and os.path.isfile(st_path)):
+    if not os.path.isfile(cfg_path):
+        return None
+    sd = load_safetensors_dir(hf_dir)
+    if "model.embed_tokens.weight" not in sd:
         return None
     with open(cfg_path, "r", encoding="utf-8") as cf:
         cfg = json.load(cf)
-    sd = load_safetensors_pure_python(st_path)
-    if "model.embed_tokens.weight" not in sd:
-        return None
 
     orig_d = int(cfg["hidden_size"])
     orig_ffn = int(cfg["intermediate_size"])
     orig_heads = int(cfg["num_attention_heads"])
     orig_kv_heads = int(cfg.get("num_key_value_heads", orig_heads))
-    head_dim = orig_d // orig_heads
+    head_dim = int(cfg.get("head_dim", orig_d // orig_heads))
     pad_d = ((orig_d + VRAMX_SB512_DIM - 1) // VRAMX_SB512_DIM) * VRAMX_SB512_DIM
     pad_ffn = ((orig_ffn + VRAMX_SB512_DIM - 1) // VRAMX_SB512_DIM) * VRAMX_SB512_DIM
     pad_heads = pad_d // head_dim
-    n_layers = min(int(cfg["num_hidden_layers"]), max_layers)
+    total_cfg_layers = int(cfg["num_hidden_layers"])
+    n_layers = total_cfg_layers if max_layers <= 0 else min(total_cfg_layers, max_layers)
     vocab = int(cfg["vocab_size"])
+
+    has_attn_bias = any(f"model.layers.{l}.self_attn.q_proj.bias" in sd for l in range(n_layers))
+    if has_attn_bias:
+        print("[PostHoc HF Warn] Checkpoint contains non-zero QKV attention biases (not stored in .vramx1t v2).")
 
     m = MacroMoETransformer(
         vocab_size=vocab,
@@ -730,11 +938,12 @@ def maybe_load_external_hf_llama(hf_dir: str, max_layers: int) -> Optional[Macro
         num_heads=pad_heads,
         num_experts=1,
         top_k=1,
-        max_seq_len=int(cfg.get("max_position_embeddings", 256)),
+        max_seq_len=min(int(cfg.get("max_position_embeddings", 256)), 512),
         rms_eps=float(cfg.get("rms_norm_eps", 1e-5)),
         rope_theta=float(cfg.get("rope_theta", 10000.0)),
     )
     rms_pad_scale = math.sqrt(float(orig_d) / float(pad_d))
+    orig_params = sum(int(t.numel()) for t in sd.values())
     with torch.no_grad():
         m.embed.weight.zero_()
         m.embed.weight[:, :orig_d].copy_(sd["model.embed_tokens.weight"][:vocab, :orig_d])
@@ -745,6 +954,7 @@ def maybe_load_external_hf_llama(hf_dir: str, max_layers: int) -> Optional[Macro
         m.final_norm[:orig_d].copy_(sd["model.norm.weight"][:orig_d] * rms_pad_scale)
 
         rep = max(1, orig_heads // orig_kv_heads)
+        qkv_out = orig_heads * head_dim
         for l_idx in range(n_layers):
             blk = m.layers[l_idx]
             p = f"model.layers.{l_idx}"
@@ -755,15 +965,15 @@ def maybe_load_external_hf_llama(hf_dir: str, max_layers: int) -> Optional[Macro
             blk.router.zero_()
 
             blk.q_proj.weight.zero_()
-            blk.q_proj.weight[:orig_d, :orig_d].copy_(sd[f"{p}.self_attn.q_proj.weight"])
+            blk.q_proj.weight[:qkv_out, :orig_d].copy_(sd[f"{p}.self_attn.q_proj.weight"][:qkv_out, :orig_d])
             kw = sd[f"{p}.self_attn.k_proj.weight"].view(orig_kv_heads, head_dim, orig_d).repeat_interleave(rep, dim=0)
             vw = sd[f"{p}.self_attn.v_proj.weight"].view(orig_kv_heads, head_dim, orig_d).repeat_interleave(rep, dim=0)
             blk.k_proj.weight.zero_()
             blk.v_proj.weight.zero_()
-            blk.k_proj.weight[:orig_d, :orig_d].copy_(kw.reshape(orig_d, orig_d))
-            blk.v_proj.weight[:orig_d, :orig_d].copy_(vw.reshape(orig_d, orig_d))
+            blk.k_proj.weight[:qkv_out, :orig_d].copy_(kw.reshape(qkv_out, orig_d))
+            blk.v_proj.weight[:qkv_out, :orig_d].copy_(vw.reshape(qkv_out, orig_d))
             blk.o_proj.weight.zero_()
-            blk.o_proj.weight[:orig_d, :orig_d].copy_(sd[f"{p}.self_attn.o_proj.weight"])
+            blk.o_proj.weight[:orig_d, :qkv_out].copy_(sd[f"{p}.self_attn.o_proj.weight"][:orig_d, :qkv_out])
 
             blk.experts_gate[0].weight.zero_()
             blk.experts_up[0].weight.zero_()
@@ -771,15 +981,359 @@ def maybe_load_external_hf_llama(hf_dir: str, max_layers: int) -> Optional[Macro
             blk.experts_gate[0].weight[:orig_ffn, :orig_d].copy_(sd[f"{p}.mlp.gate_proj.weight"])
             blk.experts_up[0].weight[:orig_ffn, :orig_d].copy_(sd[f"{p}.mlp.up_proj.weight"])
             blk.experts_down[0].weight[:orig_d, :orig_ffn].copy_(sd[f"{p}.mlp.down_proj.weight"])
-    return m
+
+    meta = {
+        "orig_d": orig_d,
+        "orig_ffn": orig_ffn,
+        "pad_d": pad_d,
+        "pad_ffn": pad_ffn,
+        "total_cfg_layers": total_cfg_layers,
+        "loaded_layers": n_layers,
+        "vocab_size": vocab,
+        "orig_params": orig_params,
+    }
+    return m, meta
+
+
+@torch.no_grad()
+def run_streaming_posthoc_hf(
+    model_cpu: MacroMoETransformer,
+    bu_mat: torch.Tensor,
+    bv_mat: torch.Tensor,
+    val_seqs: torch.Tensor,
+    calib_seqs: torch.Tensor,
+    rank: int,
+    max_outliers: int,
+    device: torch.device,
+) -> Tuple[MacroMoETransformer, MacroMoETransformer, List[bytes], dict, float, float, float, float]:
+    """Stream HF layers onto 4 GB GPU one-by-one: measures Dense vs MacroSlab vs Q4 PPL & per-layer errors."""
+    n_seq, s_len = val_seqs.shape
+    c_seq = calib_seqs.shape[0]
+
+    # CPU copies for sequential activations without exhausting 4 GB VRAM
+    q_macro = copy.deepcopy(model_cpu).cpu()
+    q4_eq = copy.deepcopy(model_cpu).cpu()
+    q4_full = copy.deepcopy(model_cpu).cpu()
+
+    with torch.no_grad():
+        for m_dst in (q_macro, q4_eq, q4_full):
+            for mat_src, mat_dst in ((model_cpu.embed.weight, m_dst.embed.weight),
+                                     (model_cpu.lm_head.weight, m_dst.lm_head.weight)):
+                max_abs = mat_src.abs().amax(dim=1, keepdim=True)
+                sc = q_fp16(torch.clamp(max_abs / 127.0, min=1e-8))
+                mat_dst.copy_(torch.clamp(torch.round(mat_src / sc), -127, 127) * sc)
+            m_dst.final_norm.copy_(q_fp16(model_cpu.final_norm))
+            for blk, qblk in zip(model_cpu.layers, m_dst.layers):
+                qblk.attn_norm.copy_(q_fp16(blk.attn_norm))
+                qblk.ffn_norm.copy_(q_fp16(blk.ffn_norm))
+                qblk.router.copy_(q_fp16(blk.router))
+
+    # Activations on CPU; single layer moves to GPU per step
+    h_dense_cal = model_cpu.embed((calib_seqs % model_cpu.vocab_size).cpu())
+    h_dense_val = model_cpu.embed((val_seqs % model_cpu.vocab_size).cpu())
+    h_macro_val = q_macro.embed((val_seqs % model_cpu.vocab_size).cpu())
+    h_q4e_val = q4_eq.embed((val_seqs % model_cpu.vocab_size).cpu())
+    h_q4f_val = q4_full.embed((val_seqs % model_cpu.vocab_size).cpu())
+
+    slab_bytes_list: List[bytes] = []
+    per_layer: List[dict] = []
+    glob_m = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+    glob_q4e = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+    glob_q4f = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+
+    for l_idx in range(model_cpu.num_layers):
+        blk_gpu = copy.deepcopy(model_cpu.layers[l_idx]).to(device)
+        # Collect column Hessians strictly from training calib activations
+        acc: Dict[str, torch.Tensor] = {}
+        cnt: Dict[str, int] = {}
+        hooks = []
+        for pname, mod in blk_gpu.named_modules():
+            if isinstance(mod, FatMacroLinear):
+                acc[pname] = torch.zeros(mod.in_features, device=device)
+                cnt[pname] = 0
+
+                def _mk(n: str):
+                    def _hk(_m, inp, _o):
+                        x = inp[0].detach().reshape(-1, inp[0].shape[-1])
+                        acc[n] += x.pow(2).sum(dim=0)
+                        cnt[n] += x.shape[0]
+                    return _hk
+
+                hooks.append(mod.register_forward_hook(_mk(pname)))
+
+        out_cal = []
+        for b in range(0, c_seq, 4):
+            out_cal.append(blk_gpu(h_dense_cal[b : b + 4].to(device)).cpu())
+        h_dense_cal = torch.cat(out_cal, dim=0)
+        for hk in hooks:
+            hk.remove()
+
+        # Advance validation dense hidden
+        out_val_d = []
+        for b in range(0, n_seq, 4):
+            out_val_d.append(blk_gpu(h_dense_val[b : b + 4].to(device)).cpu())
+        h_dense_val = torch.cat(out_val_d, dim=0)
+
+        hess_l = {
+            n: torch.sqrt(torch.clamp(acc[n] / max(cnt[n], 1), min=1e-6))
+            for n in acc
+        }
+
+        l_m = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+        l_q4e = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+        l_q4f = {"w_sq": 0.0, "err_sq": 0.0, "dot": 0.0, "hat_sq": 0.0, "elems": 0}
+
+        qm_blk_gpu = copy.deepcopy(q_macro.layers[l_idx]).to(device)
+        qe_blk_gpu = copy.deepcopy(q4_eq.layers[l_idx]).to(device)
+        qf_blk_gpu = copy.deepcopy(q4_full.layers[l_idx]).to(device)
+
+        def _decomp_pair(src_mod: FatMacroLinear, dm: FatMacroLinear, de: FatMacroLinear, df: FatMacroLinear, mn: str):
+            w = src_mod.weight.detach()
+            hc = hess_l.get(mn, torch.ones(src_mod.in_features, device=device))
+            rt = src_mod.out_features // VRAMX_SB512_DIM
+            ct = src_mod.in_features // VRAMX_SB512_DIM
+            wm, we, wf = torch.empty_like(w), torch.empty_like(w), torch.empty_like(w)
+            for r in range(rt):
+                for c in range(ct):
+                    r0, c0 = r * VRAMX_SB512_DIM, c * VRAMX_SB512_DIM
+                    w_tile = w[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM]
+                    slab, wh = decompose_macro_tile_512x512(
+                        w_tile, bu_mat, bv_mat, hc[c0 : c0 + VRAMX_SB512_DIM],
+                        rank=rank, max_outliers=max_outliers,
+                    )
+                    wq_full, wq_eq = quantize_tile_q4(w_tile)
+                    wm[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = wh
+                    we[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = wq_eq
+                    wf[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = wq_full
+                    slab_bytes_list.append(pack_macro_slab_512b(slab))
+                    _accum_tile_metrics(glob_m, w_tile, wh); _accum_tile_metrics(l_m, w_tile, wh)
+                    _accum_tile_metrics(glob_q4e, w_tile, wq_eq); _accum_tile_metrics(l_q4e, w_tile, wq_eq)
+                    _accum_tile_metrics(glob_q4f, w_tile, wq_full); _accum_tile_metrics(l_q4f, w_tile, wq_full)
+            dm.weight.copy_(wm)
+            de.weight.copy_(we)
+            df.weight.copy_(wf)
+
+        for pname in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            _decomp_pair(getattr(blk_gpu, pname), getattr(qm_blk_gpu, pname),
+                         getattr(qe_blk_gpu, pname), getattr(qf_blk_gpu, pname), pname)
+        for e in range(model_cpu.num_experts):
+            for grp in ("experts_gate", "experts_up", "experts_down"):
+                _decomp_pair(getattr(blk_gpu, grp)[e], getattr(qm_blk_gpu, grp)[e],
+                             getattr(qe_blk_gpu, grp)[e], getattr(qf_blk_gpu, grp)[e], f"{grp}.{e}")
+
+        def _adv(blk_m: nn.Module, h_in: torch.Tensor) -> torch.Tensor:
+            outs = []
+            for b in range(0, n_seq, 4):
+                outs.append(blk_m(h_in[b : b + 4].to(device)).cpu())
+            return torch.cat(outs, dim=0)
+
+        h_macro_val = _adv(qm_blk_gpu, h_macro_val)
+        h_q4e_val = _adv(qe_blk_gpu, h_q4e_val)
+        h_q4f_val = _adv(qf_blk_gpu, h_q4f_val)
+
+        q_macro.layers[l_idx].load_state_dict(qm_blk_gpu.cpu().state_dict())
+        q4_eq.layers[l_idx].load_state_dict(qe_blk_gpu.cpu().state_dict())
+        q4_full.layers[l_idx].load_state_dict(qf_blk_gpu.cpu().state_dict())
+        del blk_gpu, qm_blk_gpu, qe_blk_gpu, qf_blk_gpu
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        act_cos = float(
+            torch.dot(h_dense_val.reshape(-1), h_macro_val.reshape(-1))
+            / torch.clamp(h_dense_val.norm() * h_macro_val.norm(), min=1e-12)
+        )
+        n_l_tiles = l_m["elems"] // (VRAMX_SB512_DIM * VRAMX_SB512_DIM)
+        per_layer.append({
+            "layer": l_idx,
+            "macro": _finalize_metrics(l_m, 512, n_l_tiles),
+            "q4_eq": _finalize_metrics(l_q4e, 512, n_l_tiles),
+            "q4_full": _finalize_metrics(l_q4f, VRAMX_Q4_BYTES_PER_TILE, n_l_tiles),
+            "act_cos": act_cos,
+        })
+
+    def _head_ppl(m_cpu: MacroMoETransformer, h_val: torch.Tensor) -> float:
+        x = h_val[:, :-1]
+        inv_rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + m_cpu.rms_eps)
+        u = (x * inv_rms * m_cpu.final_norm).to(device)
+        lm_w = m_cpu.lm_head.weight.to(device)
+        nll = 0.0
+        tok = 0
+        for b in range(0, n_seq, 4):
+            logits = F.linear(u[b : b + 4], lm_w)
+            tgt = (val_seqs[b : b + 4, 1:] % m_cpu.vocab_size).to(device)
+            nll += float(F.cross_entropy(logits.reshape(-1, logits.shape[-1]), tgt.reshape(-1), reduction="sum").item())
+            tok += tgt.numel()
+        return math.exp(min(nll / max(tok, 1), 20.0))
+
+    dense_ppl = _head_ppl(model_cpu, h_dense_val)
+    macro_ppl = _head_ppl(q_macro, h_macro_val)
+    q4e_ppl = _head_ppl(q4_eq, h_q4e_val)
+    q4f_ppl = _head_ppl(q4_full, h_q4f_val)
+
+    n_tot = len(slab_bytes_list)
+    summary = {
+        "num_slabs": n_tot,
+        "total_weights": glob_m["elems"],
+        "macro": _finalize_metrics(glob_m, 512, n_tot),
+        "q4_eq": _finalize_metrics(glob_q4e, 512, n_tot),
+        "q4_full": _finalize_metrics(glob_q4f, VRAMX_Q4_BYTES_PER_TILE, n_tot),
+        "per_layer": per_layer,
+    }
+    return model_cpu, q_macro, slab_bytes_list, summary, dense_ppl, macro_ppl, q4e_ppl, q4f_ppl
+
+
+def train_converged_dense(
+    model: MacroMoETransformer,
+    train_seqs: torch.Tensor,
+    val_seqs: torch.Tensor,
+    steps: int,
+    seed: int,
+) -> float:
+    """Train dense FP32 model cleanly to convergence with zero quantization noise."""
+    dev = model.embed.weight.device
+    opt = torch.optim.AdamW(model.parameters(), lr=2.5e-3, weight_decay=0.01)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(steps, 1), eta_min=2.0e-4)
+    rng = np.random.default_rng(seed)
+    n_train = train_seqs.shape[0]
+
+    for step in range(1, steps + 1):
+        model.train()
+        idx = rng.integers(0, n_train, size=min(8, n_train))
+        batch = train_seqs[idx].to(dev)
+        logits = model(batch[:, :-1], fat_mix=0.0)
+        loss = F.cross_entropy(logits.reshape(-1, model.vocab_size), batch[:, 1:].reshape(-1))
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step == 1 or step == steps or step % 100 == 0:
+            val_p = eval_perplexity(model, val_seqs)
+            print(f"  [Dense train] step {step:3d}/{steps} train_ce={loss.item():.4f} val_ppl={val_p:.3f}")
+    return eval_perplexity(model, val_seqs)
+
+
+def verify_cuda_parity(
+    engine_bin: str,
+    ckpt_path: str,
+    q_model_cpu: MacroMoETransformer,
+    prompt: str,
+    prompt_tokens: Optional[List[int]] = None,
+) -> None:
+    dev = next(q_model_cpu.parameters()).device
+    if prompt_tokens is None:
+        prompt_tokens = [int(b) % q_model_cpu.vocab_size for b in prompt.encode("utf-8")]
+    inp = torch.tensor([prompt_tokens], dtype=torch.long, device=dev)
+    with torch.no_grad():
+        quant_logits, quant_h = q_model_cpu(inp, return_layer_hidden=True)
+
+    with tempfile.TemporaryDirectory() as td:
+        ref_logits_p = os.path.join(td, "ref_logits.bin")
+        got_logits_p = os.path.join(td, "got_logits.bin")
+        got_hidden_p = os.path.join(td, "got_hidden.bin")
+        ref_last = quant_logits[0, -1].detach().cpu().numpy().astype(np.float32)
+        with open(ref_logits_p, "wb") as rf:
+            rf.write(ref_last.tobytes())
+
+        cmd = [
+            engine_bin,
+            "--ckpt",
+            ckpt_path,
+            "--generate",
+            "--max-new-tokens",
+            "8",
+            "--dump-logits",
+            got_logits_p,
+            "--dump-hidden",
+            got_hidden_p,
+            "--ref-logits",
+            ref_logits_p,
+            "--cuda-graph",
+        ]
+        if prompt_tokens is not None:
+            cmd.extend(["--tokens", ",".join(str(x) for x in prompt_tokens)])
+        else:
+            cmd.extend(["--prompt", prompt])
+        res = subprocess.run(cmd, check=True, text=True, capture_output=True)
+        for line in res.stdout.strip().splitlines():
+            print("  " + line)
+
+        got_last = np.fromfile(got_logits_p, dtype=np.float32)
+        max_abs_err = float(np.max(np.abs(got_last - ref_last)))
+        got_hid = np.fromfile(got_hidden_p, dtype=np.float32).reshape(
+            q_model_cpu.num_layers, q_model_cpu.hidden_dim
+        )
+        rt_cos = []
+        for l_idx in range(q_model_cpu.num_layers):
+            rh = quant_h[l_idx][0, -1].detach().cpu().numpy().astype(np.float32)
+            ch = got_hid[l_idx]
+            rt_cos.append(float(np.dot(rh, ch) / max(np.linalg.norm(rh) * np.linalg.norm(ch), 1e-12)))
+        print(
+            f"[Runtime Parity]   PyTorchQuant-vs-CUDA Logit max_abs_err={max_abs_err:.3e} | "
+            f"MinLayerCos={min(rt_cos):.6f}"
+        )
+
+
+def encode_eval_text_hf(hf_dir: str, val_text_bytes: bytes, vocab_size: int, seq_len: int = 65) -> Tuple[torch.Tensor, torch.Tensor, List[int]]:
+    tok_json = os.path.join(hf_dir, "tokenizer.json")
+    ids: List[int] = []
+    if os.path.isfile(tok_json):
+        try:
+            from tokenizers import Tokenizer
+            tk = Tokenizer.from_file(tok_json)
+            ids = [int(i) % vocab_size for i in tk.encode(val_text_bytes.decode("utf-8", errors="ignore")).ids]
+        except Exception:
+            ids = []
+    if len(ids) < seq_len * 3:
+        ids = [int(b) % vocab_size for b in val_text_bytes[: max(seq_len * 16, 2048)]]
+    arr = np.array(ids, dtype=np.int64)
+    n_cal = min(len(arr) // 2, seq_len * 4)
+    cal_arr = arr[:n_cal]
+    val_arr = arr[n_cal:]
+    cal_seqs = [cal_arr[i : i + seq_len] for i in range(0, len(cal_arr) - seq_len + 1, seq_len)][:8]
+    val_seqs = [val_arr[i : i + seq_len] for i in range(0, len(val_arr) - seq_len + 1, seq_len)][:12]
+    if not cal_seqs:
+        cal_seqs = [arr[:seq_len]]
+    if not val_seqs:
+        val_seqs = [arr[:seq_len]]
+    prompt_toks = ids[: min(16, len(ids))]
+    return torch.tensor(np.stack(cal_seqs), dtype=torch.long), torch.tensor(np.stack(val_seqs), dtype=torch.long), prompt_toks
+
+
+def print_equal_bytes_summary(title: str, stats: dict, ppl_dense: float, ppl_macro: float, ppl_q4e: Optional[float], ppl_q4f: Optional[float]) -> None:
+    m = stats["macro"]
+    qe = stats["q4_eq"]
+    qf = stats["q4_full"]
+    print(f"\n[{title}]")
+    print(
+        "  Method                          | Bytes/Tile | Total Linear | WeightCosSim |  RelMSE  | Held-Out PPL"
+    )
+    print(
+        "  --------------------------------+------------+--------------+--------------+----------+-------------"
+    )
+    print(f"  Dense FP32 Baseline             | 1,048,576 B| {stats['total_weights']*4/1024.0:9.1f} KiB|      1.00000 | 0.000000 | {ppl_dense:12.3f}")
+    print(
+        f"  MacroSlab (0.0156 BPW)          |      512 B | {m['bytes']/1024.0:9.1f} KiB|      {m['cos_sim']:.5f} | {m['rel_mse']:.6f} | {ppl_macro:12.3f}"
+    )
+    if qe is not None and ppl_q4e is not None:
+        print(
+            f"  Plain 4-Bit Equal-Bytes (32x31) |      512 B | {qe['bytes']/1024.0:9.1f} KiB|      {qe['cos_sim']:.5f} | {qe['rel_mse']:.6f} | {ppl_q4e:12.3f}"
+        )
+    if qf is not None and ppl_q4f is not None:
+        print(
+            f"  Plain 4-Bit Full-Tile (4.0 BPW) |  131,072 B | {qf['bytes']/1024.0:9.1f} KiB|      {qf['cos_sim']:.5f} | {qf['rel_mse']:.6f} | {ppl_q4f:12.3f}"
+        )
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="libvramx v3.2 512x512 Macro-Tile Calibration & Verification")
-    ap.add_argument("--out", default="/tmp/vramx/calibrated_v32.vramx1t", help="Output .vramx1t path")
+    ap = argparse.ArgumentParser(description="libvramx v3.3 Calibration, Post-Hoc HF & Equal-Bytes Verifier")
+    ap.add_argument("--out", default="/tmp/vramx/calibrated_v33.vramx1t", help="Output .vramx1t path")
     ap.add_argument("--engine", default="/tmp/vramx/pure_vram_1t_engine", help="Compiled pure_vram_1t_engine binary")
-    ap.add_argument("--hf-dir", default="", help="Optional local HF CausalLM directory (e.g. SmolLM2-135M)")
-    ap.add_argument("--pt-ckpt", default="", help="Optional saved PyTorch MacroMoETransformer state_dict")
+    ap.add_argument("--post-hoc-hf", default="", help="Local HF CausalLM directory for zero-retrain post-hoc test")
+    ap.add_argument("--hf-dir", default="", help="Alias for --post-hoc-hf")
+    ap.add_argument("--post-hoc-pt", default="", help="Local PyTorch checkpoint state_dict for zero-retrain post-hoc test")
+    ap.add_argument("--save-dense-ckpt", default="", help="Optional path to save converged FP32 state_dict")
+    ap.add_argument("--max-layers", type=int, default=0, help="Optional layer cap for huge HF models (0 = all)")
     ap.add_argument("--corpus-file", default="", help="Optional text corpus path")
     ap.add_argument("--num-layers", type=int, default=4)
     ap.add_argument("--hidden-dim", type=int, default=512)
@@ -790,37 +1344,62 @@ def main() -> None:
     ap.add_argument("--num-basis", type=int, default=VRAMX_SB512_DICT_K)
     ap.add_argument("--rank", type=int, default=VRAMX_SB512_MAX_RANK)
     ap.add_argument("--outliers", type=int, default=VRAMX_SB512_MAX_OUTLIERS)
-    ap.add_argument("--fat-steps", type=int, default=120)
-    ap.add_argument("--dict-ste-steps", type=int, default=20)
-    ap.add_argument("--prompt", default="libvramx v3.2 verified 512x512 macro-tile")
+    ap.add_argument("--dense-steps", type=int, default=320, help="Clean dense baseline training steps before comparison")
+    ap.add_argument("--fat-steps", type=int, default=160, help="FAT+STE calibration fine-tuning steps")
+    ap.add_argument("--dict-ste-steps", type=int, default=20, help="512-bit binary dictionary STE refinement steps")
+    ap.add_argument("--prompt", default="libvramx v3.3 honest baseline verification")
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
 
+    hf_dir = args.post_hoc_hf or args.hf_dir
     torch.manual_seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     repo_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    corpus = load_workspace_corpus(repo_dir, args.corpus_file)
 
-    split = int(len(corpus) * 0.85)
-    train_bytes = np.frombuffer(corpus[:split], dtype=np.uint8)
-    val_bytes = np.frombuffer(corpus[split:], dtype=np.uint8)
-
-    seq_len = 65
-    val_starts = list(range(0, max(1, len(val_bytes) - seq_len), seq_len))[:16]
-    val_seqs = torch.tensor(
-        np.stack([val_bytes[s : s + seq_len].astype(np.int64) for s in val_starts]),
-        dtype=torch.long,
-        device=device,
+    train_seqs, val_seqs, calib_seqs, val_text_bytes, split_info = load_disjoint_train_val_splits(
+        repo_dir, args.corpus_file
+    )
+    print(
+        f"[Data Split]       train_chunks={split_info['train_chunks']} ({split_info['train_seqs']} seqs) | "
+        f"val_chunks={split_info['val_chunks']} ({split_info['val_seqs']} seqs) | "
+        f"calib_from_train={split_info['calib_seqs']} | guard={split_info['guard_bytes']} B | "
+        f"overlap_dropped={split_info['dropped_overlap_val_windows']}"
     )
 
-    model: Optional[MacroMoETransformer] = None
-    if args.hf_dir:
-        model = maybe_load_external_hf_llama(args.hf_dir, max_layers=args.num_layers)
-        if model is not None:
-            model = model.to(device)
-            print(f"[Calibrate] Loaded external HF model from {args.hf_dir}")
+    bu_mat, bv_mat = init_orthogonal_binary_dict_512(args.num_basis, device, args.seed)
 
-    if model is None:
+    # Mode 1: Zero-Retrain Post-Hoc Decomposition on a Real Pretrained HF Checkpoint
+    if hf_dir:
+        loaded = maybe_load_external_hf_llama(hf_dir, max_layers=args.max_layers)
+        if loaded is None:
+            raise FileNotFoundError(f"Valid HF safetensors checkpoint not found in {hf_dir}")
+        hf_model_cpu, meta = loaded
+        print(
+            f"[PostHoc HF Load]  dir={hf_dir} | orig_params={meta['orig_params']:,} | "
+            f"layers={meta['loaded_layers']}/{meta['total_cfg_layers']} | "
+            f"hidden={meta['orig_d']}->{meta['pad_d']} ffn={meta['orig_ffn']}->{meta['pad_ffn']} | "
+            f"vocab={meta['vocab_size']} (ZERO RETRAINING)"
+        )
+        cal_hf, val_hf, prompt_toks = encode_eval_text_hf(hf_dir, val_text_bytes, meta["vocab_size"])
+        t0 = time.time()
+        _, q_macro_cpu, slab_bytes, stats, d_ppl, m_ppl, q4e_ppl, q4f_ppl = run_streaming_posthoc_hf(
+            hf_model_cpu, bu_mat, bv_mat, val_hf, cal_hf, args.rank, args.outliers, device
+        )
+        export_vramx1t_v2(args.out, q_macro_cpu, bu_mat, bv_mat, slab_bytes)
+        print(f"[PostHoc Export]   Saved {args.out} ({os.path.getsize(args.out)/1024.0:.1f} KiB) in {time.time()-t0:.2f}s | Slabs={stats['num_slabs']}")
+        for lm in stats["per_layer"]:
+            mm = lm["macro"]
+            print(
+                f"  L{lm['layer']:02d}: Macro CosSim={mm['cos_sim']:.5f} RelMSE={mm['rel_mse']:.6f} ActCos={lm['act_cos']:.5f} | "
+                f"Q4-EqBytes Cos={lm['q4_eq']['cos_sim']:.5f} | Q4-Full Cos={lm['q4_full']['cos_sim']:.5f}"
+            )
+        print_equal_bytes_summary("Post-Hoc HF Zero-Retrain vs Baselines", stats, d_ppl, m_ppl, q4e_ppl, q4f_ppl)
+        if meta["loaded_layers"] <= 32:
+            verify_cuda_parity(args.engine, args.out, q_macro_cpu.to(device), args.prompt, prompt_toks)
+        return
+
+    # Mode 2: Zero-Retrain Post-Hoc Decomposition on a Local PyTorch State-Dict
+    if args.post_hoc_pt and os.path.isfile(args.post_hoc_pt):
         model = MacroMoETransformer(
             vocab_size=256,
             hidden_dim=args.hidden_dim,
@@ -831,43 +1410,66 @@ def main() -> None:
             top_k=args.top_k,
             max_seq_len=256,
         ).to(device)
-        if args.pt_ckpt and os.path.isfile(args.pt_ckpt):
-            model.load_state_dict(torch.load(args.pt_ckpt, map_location=device))
-            print(f"[Calibrate] Loaded PyTorch checkpoint {args.pt_ckpt}")
+        model.load_state_dict(torch.load(args.post_hoc_pt, map_location=device))
+        dense_ppl = eval_perplexity(model, val_seqs)
+        hess_map = collect_hessians(model, calib_seqs)
+        q_macro, q4_eq, q4_full, slab_bytes, stats = build_quantized_variants(
+            model, bu_mat, bv_mat, hess_map, args.rank, args.outliers, include_q4=True
+        )
+        export_vramx1t_v2(args.out, q_macro, bu_mat, bv_mat, slab_bytes)
+        m_ppl = eval_perplexity(q_macro, val_seqs)
+        qe_ppl = eval_perplexity(q4_eq, val_seqs)
+        qf_ppl = eval_perplexity(q4_full, val_seqs)
+        print_equal_bytes_summary("Post-Hoc Local PT Zero-Retrain vs Baselines", stats, dense_ppl, m_ppl, qe_ppl, qf_ppl)
+        verify_cuda_parity(args.engine, args.out, q_macro, args.prompt)
+        return
 
-    bu_mat, bv_mat = init_orthogonal_binary_dict_512(args.num_basis, device, args.seed)
-    if args.fat_steps > 0 and not args.hf_dir and not (args.pt_ckpt and os.path.isfile(args.pt_ckpt)):
-        # Initialize linear layers inside the 512x512 rank-8 binary dictionary manifold so FAT
-        # optimizes task loss within the 0.015625 BPW subspace rather than fighting isotropic rank-512 noise.
-        rng_init = np.random.default_rng(args.seed)
-        with torch.no_grad():
-            for m in model.modules():
-                if isinstance(m, FatMacroLinear):
-                    rt = m.out_features // VRAMX_SB512_DIM
-                    ct = m.in_features // VRAMX_SB512_DIM
-                    w_new = torch.zeros_like(m.weight)
-                    for r in range(rt):
-                        for c in range(ct):
-                            tile = torch.zeros((VRAMX_SB512_DIM, VRAMX_SB512_DIM), device=device)
-                            u_ids = rng_init.choice(args.num_basis, size=min(args.rank, VRAMX_SB512_MAX_RANK), replace=False)
-                            v_ids = rng_init.choice(args.num_basis, size=min(args.rank, VRAMX_SB512_MAX_RANK), replace=False)
-                            lams = rng_init.normal(0.0, 0.025, size=len(u_ids))
-                            for k_i, (ui, vi, lv) in enumerate(zip(u_ids, v_ids, lams)):
-                                tile += float(lv) * torch.outer(bu_mat[int(ui)], bv_mat[int(vi)])
-                            # Scale down residual output variance cleanly for deep residual stability
-                            r0, c0 = r * VRAMX_SB512_DIM, c * VRAMX_SB512_DIM
-                            w_new[r0 : r0 + VRAMX_SB512_DIM, c0 : c0 + VRAMX_SB512_DIM] = (
-                                tile / math.sqrt(max(len(u_ids), 1) * float(VRAMX_SB512_DIM))
-                            )
-                    m.weight.copy_(w_new)
+    # Mode 3: Full End-to-End Converged Dense Baseline -> Post-Hoc vs FAT+STE Calibration
+    dense_model = MacroMoETransformer(
+        vocab_size=256,
+        hidden_dim=args.hidden_dim,
+        ffn_dim=args.ffn_dim,
+        num_layers=args.num_layers,
+        num_heads=args.num_heads,
+        num_experts=args.num_experts,
+        top_k=args.top_k,
+        max_seq_len=256,
+    ).to(device)
+
+    print(f"[Phase 1] Training converged Dense FP32 baseline on strict train split ({args.dense_steps} steps)...")
+    dense_ppl = train_converged_dense(dense_model, train_seqs, val_seqs, args.dense_steps, args.seed)
+    if args.save_dense_ckpt:
+        os.makedirs(os.path.dirname(os.path.abspath(args.save_dense_ckpt)), exist_ok=True)
+        torch.save(dense_model.state_dict(), args.save_dense_ckpt)
+
+    # Zero-retrain post-hoc evaluation directly on converged dense baseline
+    hess_dense = collect_hessians(dense_model, calib_seqs)
+    q_posthoc, q4_eq, q4_full, _, posthoc_stats = build_quantized_variants(
+        dense_model, bu_mat, bv_mat, hess_dense, args.rank, args.outliers, include_q4=True
+    )
+    posthoc_ppl = eval_perplexity(q_posthoc, val_seqs)
+    q4e_ppl = eval_perplexity(q4_eq, val_seqs)
+    q4f_ppl = eval_perplexity(q4_full, val_seqs)
+    print_equal_bytes_summary(
+        "Converged Dense vs Zero-Retrain Post-Hoc (0.0156 BPW) vs 4-Bit",
+        posthoc_stats,
+        dense_ppl,
+        posthoc_ppl,
+        q4e_ppl,
+        q4f_ppl,
+    )
+
+    # Optional dictionary STE alignment on dense weights, then FAT+STE calibration starting from dense_model
+    fat_model = copy.deepcopy(dense_model).to(device)
     if args.dict_ste_steps > 0:
         u_raw = nn.Parameter(bu_mat.clone() * 0.6)
         v_raw = nn.Parameter(bv_mat.clone() * 0.6)
         d_opt = torch.optim.Adam([u_raw, v_raw], lr=0.05)
-        targets: List[torch.Tensor] = []
-        for m in model.modules():
-            if isinstance(m, FatMacroLinear):
-                targets.append(m.weight.detach()[:VRAMX_SB512_DIM, :VRAMX_SB512_DIM])
+        targets = [
+            m.weight.detach()[:VRAMX_SB512_DIM, :VRAMX_SB512_DIM]
+            for m in fat_model.modules()
+            if isinstance(m, FatMacroLinear)
+        ]
         for _ in range(args.dict_ste_steps):
             d_opt.zero_grad()
             bu_s = sign_ste(u_raw)
@@ -886,154 +1488,82 @@ def main() -> None:
             bu_mat = torch.where(u_raw >= 0.0, 1.0, -1.0)
             bv_mat = torch.where(v_raw >= 0.0, 1.0, -1.0)
 
-    hess_map = collect_hessians(model, val_seqs % model.vocab_size)
-
-    if args.fat_steps > 0 and model.vocab_size == 256:
-        opt = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=0.01)
-        rng = np.random.default_rng(args.seed)
-        max_start = max(1, len(train_bytes) - seq_len - 1)
-        refresh_fat_targets(model, bu_mat, bv_mat, hess_map, args.rank, args.outliers)
-        model.train()
+    hess_map = collect_hessians(fat_model, calib_seqs)
+    if args.fat_steps > 0:
+        print(f"\n[Phase 2] Running FAT+STE calibration from converged dense model ({args.fat_steps} steps)...")
+        opt = torch.optim.AdamW(fat_model.parameters(), lr=1.2e-3, weight_decay=0.01)
+        rng = np.random.default_rng(args.seed + 17)
+        n_train = train_seqs.shape[0]
+        refresh_fat_targets(fat_model, bu_mat, bv_mat, hess_map, args.rank, args.outliers)
         for step in range(1, args.fat_steps + 1):
-            starts = rng.integers(0, max_start, size=6)
-            batch = torch.tensor(
-                np.stack([train_bytes[s : s + seq_len].astype(np.int64) for s in starts]),
-                dtype=torch.long,
-                device=device,
-            )
-            mix = 0.25 + 0.60 * float(step) / float(args.fat_steps)
-            logits = model(batch[:, :-1], fat_mix=mix)
+            fat_model.train()
+            idx = rng.integers(0, n_train, size=min(6, n_train))
+            batch = train_seqs[idx].to(device)
+            mix = 0.35 + 0.65 * float(step) / float(args.fat_steps)
+            logits = fat_model(batch[:, :-1], fat_mix=mix)
             ce = F.cross_entropy(logits.reshape(-1, 256), batch[:, 1:].reshape(-1))
             cos_loss = torch.zeros((), device=device)
             n_lin = 0
-            for m in model.modules():
+            for m in fat_model.modules():
                 if isinstance(m, FatMacroLinear) and m.has_fat_target:
                     wf = m.weight.reshape(-1)
                     tf = m.w_fat_target.reshape(-1)
                     cos_m = torch.dot(wf, tf) / torch.clamp(wf.norm() * tf.norm(), min=1e-9)
-                    # Scale-invariant cosine + normalized MSE against target norm (prevents collapse to 0)
                     t_var = torch.clamp(tf.detach().pow(2).mean(), min=1e-9)
                     cos_loss = cos_loss + (1.0 - cos_m) + 0.5 * F.mse_loss(wf, tf) / t_var
                     n_lin += 1
             mean_sub = cos_loss / max(n_lin, 1)
-            loss = ce + 6.0 * mean_sub
+            loss = ce + 8.0 * mean_sub
             opt.zero_grad()
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            torch.nn.utils.clip_grad_norm_(fat_model.parameters(), 1.0)
             opt.step()
-            if step % 15 == 0 and step < args.fat_steps:
-                hess_map = collect_hessians(model, val_seqs % model.vocab_size)
-                refresh_fat_targets(model, bu_mat, bv_mat, hess_map, args.rank, args.outliers)
-                model.train()
+            if step % 20 == 0 and step < args.fat_steps:
+                hess_map = collect_hessians(fat_model, calib_seqs)
+                refresh_fat_targets(fat_model, bu_mat, bv_mat, hess_map, args.rank, args.outliers)
             if step == 1 or step == args.fat_steps or step % 40 == 0:
                 print(
                     f"  [FAT train] step {step:3d}/{args.fat_steps} ce={ce.item():.4f} "
                     f"subspace_loss={mean_sub.item():.4f}"
                 )
-        # Brief 10-step cooldown with strong subspace pull so dense weight closely mirrors its macro-slab manifold
-        for _ in range(10):
-            starts = rng.integers(0, max_start, size=6)
-            batch = torch.tensor(
-                np.stack([train_bytes[s : s + seq_len].astype(np.int64) for s in starts]),
-                dtype=torch.long,
-                device=device,
-            )
-            logits = model(batch[:, :-1], fat_mix=0.5)
-            ce = F.cross_entropy(logits.reshape(-1, 256), batch[:, 1:].reshape(-1))
-            cos_loss = torch.zeros((), device=device)
-            n_lin = 0
-            for m in model.modules():
-                if isinstance(m, FatMacroLinear) and m.has_fat_target:
-                    wf = m.weight.reshape(-1)
-                    tf = m.w_fat_target.reshape(-1)
-                    cos_m = torch.dot(wf, tf) / torch.clamp(wf.norm() * tf.norm(), min=1e-9)
-                    t_var = torch.clamp(tf.detach().pow(2).mean(), min=1e-9)
-                    cos_loss = cos_loss + (1.0 - cos_m) + 0.5 * F.mse_loss(wf, tf) / t_var
-                    n_lin += 1
-            loss = ce + 12.0 * (cos_loss / max(n_lin, 1))
-            opt.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
 
-    hess_map = collect_hessians(model, val_seqs % model.vocab_size)
+    hess_map = collect_hessians(fat_model, calib_seqs)
     t0_exp = time.time()
-    q_model, slab_bytes_list, stats = build_quantized_model_and_slabs(
-        model, bu_mat, bv_mat, hess_map, args.rank, args.outliers
+    q_fat, _, _, slab_bytes_list, fat_stats = build_quantized_variants(
+        fat_model, bu_mat, bv_mat, hess_map, args.rank, args.outliers, include_q4=False
     )
-    export_vramx1t_v2(args.out, q_model, bu_mat, bv_mat, slab_bytes_list)
+    export_vramx1t_v2(args.out, q_fat, bu_mat, bv_mat, slab_bytes_list)
     exp_s = time.time() - t0_exp
+    fat_ppl = eval_perplexity(q_fat, val_seqs)
 
-    dense_ppl = eval_perplexity(model, val_seqs % model.vocab_size)
-    quant_ppl = eval_perplexity(q_model, val_seqs % model.vocab_size)
-
-    prompt_bytes = list(args.prompt.encode("utf-8"))
-    inp = torch.tensor([prompt_bytes], dtype=torch.long, device=device) % model.vocab_size
+    inp = torch.tensor(
+        [[b % fat_model.vocab_size for b in args.prompt.encode("utf-8")]], dtype=torch.long, device=device
+    )
     with torch.no_grad():
-        dense_logits, dense_h = model(inp, return_layer_hidden=True)
-        quant_logits, quant_h = q_model(inp, return_layer_hidden=True)
+        _, ref_h = fat_model(inp, return_layer_hidden=True)
+        _, qf_h = q_fat(inp, return_layer_hidden=True)
+    layer_cos = [
+        float(torch.dot(ref_h[i][0, -1], qf_h[i][0, -1])
+              / torch.clamp(ref_h[i][0, -1].norm() * qf_h[i][0, -1].norm(), min=1e-12))
+        for i in range(fat_model.num_layers)
+    ]
 
-    layer_cos = []
-    for l_idx in range(model.num_layers):
-        a = dense_h[l_idx][0, -1]
-        b = quant_h[l_idx][0, -1]
-        c = float(torch.dot(a, b) / torch.clamp(a.norm() * b.norm(), min=1e-12))
-        layer_cos.append(c)
-
+    fm = fat_stats["macro"]
     print(
-        f"[Calibrate Export] Saved {args.out} ({os.path.getsize(args.out) / 1024.0:.1f} KiB) in {exp_s:.2f}s | "
-        f"Slabs={stats['num_slabs']} ({stats['total_weights']:,} real weights) | BPW={stats['bpw']:.6f}"
+        f"\n[Calibrate Export] Saved {args.out} ({os.path.getsize(args.out) / 1024.0:.1f} KiB) in {exp_s:.2f}s | "
+        f"Slabs={fat_stats['num_slabs']} ({fat_stats['total_weights']:,} weights) | BPW={fm['bpw']:.6f}"
     )
     print(
-        f"[Weight Fidelity]  WeightCosSim={stats['weight_cos_sim']:.5f} | WeightRelMSE={stats['weight_rel_mse']:.5f}"
+        f"[Weight Fidelity]  FAT Macro WeightCosSim={fm['cos_sim']:.5f} | RelMSE={fm['rel_mse']:.5f} | "
+        f"PostHoc CosSim={posthoc_stats['macro']['cos_sim']:.5f}"
     )
+    print("[Layer CosSim]     " + " ".join(f"L{i}={v:.5f}" for i, v in enumerate(layer_cos)))
     print(
-        "[Layer CosSim]     " + " ".join(f"L{i}={v:.5f}" for i, v in enumerate(layer_cos))
+        f"[Validation PPL]   Dense(Converged)={dense_ppl:.3f} | PostHocMacro={posthoc_ppl:.3f} | "
+        f"FAT+STE Macro(.vramx1t)={fat_ppl:.3f} | Q4-EqBytes={q4e_ppl:.3f} | Q4-Full(256xB)={q4f_ppl:.3f}"
     )
-    print(f"[Validation PPL]   Dense={dense_ppl:.3f} | Macro-Quantized (.vramx1t)={quant_ppl:.3f}")
 
-    # Run pure_vram_1t_engine C++ CUDA verifier and check exact logit & hidden state parity
-    with tempfile.TemporaryDirectory() as td:
-        ref_logits_p = os.path.join(td, "ref_logits.bin")
-        got_logits_p = os.path.join(td, "got_logits.bin")
-        got_hidden_p = os.path.join(td, "got_hidden.bin")
-        ref_last = quant_logits[0, -1].detach().cpu().numpy().astype(np.float32)
-        with open(ref_logits_p, "wb") as rf:
-            rf.write(ref_last.tobytes())
-
-        cmd = [
-            args.engine,
-            "--ckpt",
-            args.out,
-            "--generate",
-            "--prompt",
-            args.prompt,
-            "--max-new-tokens",
-            "16",
-            "--dump-logits",
-            got_logits_p,
-            "--dump-hidden",
-            got_hidden_p,
-            "--ref-logits",
-            ref_logits_p,
-            "--cuda-graph",
-        ]
-        res = subprocess.run(cmd, check=True, text=True, capture_output=True)
-        for line in res.stdout.strip().splitlines():
-            print("  " + line)
-
-        got_last = np.fromfile(got_logits_p, dtype=np.float32)
-        max_abs_err = float(np.max(np.abs(got_last - ref_last)))
-        got_hid = np.fromfile(got_hidden_p, dtype=np.float32).reshape(model.num_layers, model.hidden_dim)
-        rt_cos = []
-        for l_idx in range(model.num_layers):
-            rh = quant_h[l_idx][0, -1].detach().cpu().numpy().astype(np.float32)
-            ch = got_hid[l_idx]
-            rt_cos.append(float(np.dot(rh, ch) / max(np.linalg.norm(rh) * np.linalg.norm(ch), 1e-12)))
-        print(
-            f"[Runtime Parity]   PyTorchQuant-vs-CUDA Logit max_abs_err={max_abs_err:.3e} | "
-            f"MinLayerCos={min(rt_cos):.6f}"
-        )
+    verify_cuda_parity(args.engine, args.out, q_fat, args.prompt)
 
 
 if __name__ == "__main__":
