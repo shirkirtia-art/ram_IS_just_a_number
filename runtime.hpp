@@ -152,6 +152,14 @@ public:
     // Compile user CUDA source in the Runtime's active CUcontext (with -lineinfo on sm_86)
     void* compile_cuda_module(const std::string& cu_file_path);
     void unload_cuda_module(void* module_handle);
+    void* get_kernel_function(void* module_handle, const char* kernel_name);
+    void launch_function(
+        void* fn_handle,
+        uint32_t grid_x,
+        uint32_t block_x,
+        uint32_t shared_bytes,
+        void* stream_handle,
+        void** args);
     void launch_kernel(
         void* module_handle,
         const char* kernel_name,

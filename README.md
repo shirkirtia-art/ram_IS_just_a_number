@@ -1,25 +1,31 @@
-# `libvramx` v2.1 — Explicit Tile-Aware GPU Memory Virtualization & Compression
+# `libvramx` v3.0 — Pure-VRAM 1T & Tile-Aware GPU Memory Virtualization
 
-`libvramx` is a tile-aware C++/CUDA virtual memory runtime for NVIDIA GPUs (`sm_86` Ampere verified) that expands usable GPU working-set capacity via whole-4 KB-page warp Base-Delta-Immediate (BDI) compression and out-of-core pinned System RAM spillover, without Unified Memory page-fault storms.
+`libvramx` is a C++/CUDA virtual memory and pure-VRAM execution runtime for NVIDIA GPUs (`sm_86` Ampere verified) supporting two execution tiers:
+1. **v2.0 / v2.1 Out-of-Core Compressed Runtime:** Expands `4 GB` VRAM working sets (`2.0`–`12.0 GiB`) via whole-4 KB-page warp BDI compression, direct SMEM-to-Zone-2 commits, and double-buffered host spillover without Unified Memory page-fault storms.
+2. **v3.0-pure-vram-1t Zero-Host-RAM Engine:** Executes a **1-trillion-parameter (`10^12`)** virtual sparse MoE footprint strictly inside `~1.66 GiB` of GPU VRAM (`0 B` System RAM, `0 B` SSD, `0` Zone 1 frames) using a **Shared-Basis 1-Bit Dictionary + Sparse FP16 Outlier** codec (`CODEC_LOWRANK_1BIT = 3`), fused on-chip SRAM GEMV/GEMM, BDI KV compression, `M=4` speculative verification, and captured CUDA Graphs.
 
 ---
 
-## Architecture Overview (v2.0 / v2.1)
+## Architecture Overview (v2.1 & v3.0-pure-vram-1t)
 
-For full design derivations and invariants, see [ARCHITECTURE_v2.md](ARCHITECTURE_v2.md).
+For detailed design derivations, see [ARCHITECTURE_v2.md](ARCHITECTURE_v2.md) and [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md).
 
 - **Whole-4 KB Page Granularity & 8-Byte Union `VramxPTE` (`vramx_pte.cuh`):**
-  Maps a configurable virtual address space (`64 GiB` / `16,777,216` pages default) into four residency states (`RES_ZERO_ELIDED`, `RES_VRAM_COMPRESSED`, `RES_ZONE1_ACTIVE`, `RES_HOST_BACKED`) and two active storage codecs (`CODEC_BDI_PACKED`, `CODEC_RAW_4KB`), with `RES_HOST_BACKED` reinterpreting 51 bits as a 32-byte-aligned host slab index (addressing up to `64 PiB` of System RAM).
+  Maps virtual pages across four residency states (`RES_ZERO_ELIDED`, `RES_VRAM_COMPRESSED`, `RES_ZONE1_ACTIVE`, `RES_HOST_BACKED`) and codecs (`CODEC_RAW_4KB`, `CODEC_BDI_PACKED`, `CODEC_DELTA_XOR`, `CODEC_LOWRANK_1BIT`), addressing up to `64 PiB` of pinned host slabs via 51-bit union encoding when host spillover is enabled.
 - **Warp-Private Tagged SMEM TLB (`WarpTlbEntry`):**
   16-entry × 16-byte (`256 B/warp`) warp-private Shared Memory TLB (`slot = vpage_id & 15`, `tag = vpage_id >> 4`) updated via uniform 16-byte `uint4` writes for Ampere Independent Thread Scheduling safety.
 - **256 KiB Super-Slab Zone 2 Allocator (`slab_alloc.cuh`):**
   Manages compressed Zone 2 VRAM slabs across 12 quantized burst size classes (`{4, 8, 12, 16, 24, 32, 48, 64, 80, 96, 112, 128}` × 32 B = `128 B` to `4,096 B`) using a 2-level bitmap (`SLAB_UNBOUND` / `SLAB_ACTIVE` / `SLAB_DRAINING` CAS transitions) and epoch-tagged `DeferredFreeQueue` reclamation.
 - **Order-Preserving Warp BDI Codec (`bdi_codec.cuh`):**
-  Converts `uint32_t`, `int32_t` (`^ 0x80000000u`), and `float` (IEEE-754 monotonic transform) elements into unsigned deltas across 32 chunks of 128 B, snaps chunk widths to `{0, 1, 2, 4, 8, 16, 32}` bits for 32-bit-aligned unpack/pack without cross-word funnel shifts, elides all-zero pages (`0 B` allocated), and falls back to `CODEC_RAW_4KB` above `96` bursts (`3,072 B`).
+  Converts `uint32_t`, `int32_t` (`^ 0x80000000u`), and `float` (IEEE-754 monotonic transform) elements into unsigned deltas across 32 chunks of 128 B, snaps chunk widths to `{0, 1, 2, 4, 8, 16, 32}` bits for 32-bit-aligned pack/unpack, elides all-zero pages (`0 B` allocated), and falls back to `CODEC_RAW_4KB` above `96` bursts (`3,072 B`).
 - **v2.1 Key Enhancements:**
-  1. **Direct SMEM-to-Zone-2 Commit (`page_view<T>::commit_smem_page`):** Compresses a 4 KB Shared Memory output tile straight into a Zone 2 slab, atomically swaps the `VramxPTE`, and enqueues replaced Zone 2 slabs to `DeferredFreeQueue` (`ACCESS_WRITE_ZONE2_DIRECT`), bypassing Zone 1 checkout/flush completely.
-  2. **4-Warp Parallel Radix Scatter:** Processes each 256-page super-tile across 4 warps (`128` threads) using per-warp 256-bin Shared Memory sub-counts and exclusive warp prefix sums for contention-free concurrent bucket emission.
-  3. **Hardware-Coherent Zone 1 Checkout & Double-Buffered Host Spillover (`runtime.hpp`, `runtime.cu`):** Checks out `ACCESS_READ_WRITE` / `ACCESS_WRITE_DISCARD` pages into uncompressed 4 KB Zone 1 frames for native atomics/stores, and spills cold Zone 2 pages to a `HostSlabPool` (`cudaHostAlloc`) with overlapped bulk PCIe DMA prefetching on `copy_stream`.
+  1. **Direct SMEM-to-Zone-2 Commit (`page_view<T>::commit_smem_page`):** Compresses a 4 KB Shared Memory output tile straight into a Zone 2 slab (`ACCESS_WRITE_ZONE2_DIRECT`), bypassing Zone 1 checkout/flush completely.
+  2. **4-Warp Parallel Radix Scatter:** Processes each 256-page super-tile across 4 warps (`128` threads) using per-warp 256-bin Shared Memory sub-counts and exclusive warp prefix sums.
+  3. **Zone 1 Checkout & Double-Buffered Host Spillover (`runtime.hpp`, `runtime.cu`):** Checks out `ACCESS_READ_WRITE` / `ACCESS_WRITE_DISCARD` pages into uncompressed Zone 1 frames for native atomics/stores, and spills cold Zone 2 pages to `HostSlabPool` when `host_pool_bytes > 0`.
+- **v3.0-pure-vram-1t Engine (`shared_basis_1t.cuh`, `pure_vram_1t_engine.cu`):**
+  1. **Shared-Basis 1-Bit + Sparse Outlier Codec (`CODEC_LOWRANK_1BIT`):** Decomposes tiles as $W^{(\ell, e)} = \text{diag}(h^{(\ell, e)}) \left(\sum_{k=1}^{r} \lambda_k^{(\ell, e)}\, b^{(U)}_{i_k} (b^{(V)}_{j_k})^\top\right) \text{diag}(g^{(\ell, e)}) + S_{\text{sparse}}^{(\ell, e)}$ over pinned `8.80 MiB` 1-bit dictionaries (`576,716` vector pairs) and compact `512 B` `SharedBasisTileSlab` slabs (`0.01396 BPW`, `10^12` params in `1,655.69 MiB`).
+  2. **Fused On-Chip SRAM GEMV (`shared_basis_gemv_64x64_warp`):** Evaluates `M=1` and `M=4` candidate tokens directly in Shared Memory & warp shuffles with portable inline PTX FP16 math (`cvt.f32.f16` / `cvt.rn.f16.f32`, NVRTC & `nvcc` compatible without `<cuda_fp16.h>`) and zero global VRAM matrix expansion.
+  3. **Captured CUDA Graph + Speculative Verification + BDI KV Cache:** Captures draft routing, 64 MoE layers, `BDI_FLOAT_F32` `commit_smem_page` KV writes, and `M=4` verification into a single 67-node CUDA Graph (`CUgraphExec` / `cudaGraphExec_t`) with `0 B` System RAM. *(Requires Factorization-Aware Training (FAT) to train weights into the `0.0135 - 0.020 BPW` shared basis; see [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md).)*
 
 ---
 
@@ -40,8 +46,11 @@ make test
 # Build and run the full RTX 2050 benchmark suite (2.0 GiB - 12.0 GiB)
 make bench
 
+# Build and run the v3.0-pure-vram-1t 1-trillion-parameter pure-VRAM CUDA Graph benchmark
+make 1t-vram-bench
+
 # Override compiler mode or output directory explicitly
-make USE_NVRTC=1 BIN_DIR=/tmp/vramx test
+make USE_NVRTC=1 BIN_DIR=/tmp/vramx 1t-vram-bench
 ```
 
 > **Note:** On the verification host (NVIDIA GeForce RTX 2050, `sm_86`), `nvcc` is not installed, so all verified builds and runs used the `VRAMX_USE_NVRTC` (`g++ -O2 -std=c++17 -Wall -Wextra -DVRAMX_USE_NVRTC`) path.
@@ -139,6 +148,22 @@ Configuration: `Zone2=9830 slabs (2457.5 MiB), Zone1=32768 frames (128.0 MiB), P
 | **Graph Traversal (2-Ph)** | 6.0 | 2.65x | 1157.5 | 0.0 | 3.1 | 3.1 | 6.9 | 203.9 | 0.03x |
 | **Graph Traversal (2-Ph)** | 12.0 | 2.65x | 2214.0 | 102.0 | OOM/N/A | 173204.5 | 175271.8 | 1189.8 | **147.31x** |
 
+### v3.0 Pure-VRAM 1-Trillion-Parameter Engine (`make 1t-vram-bench`)
+
+Configuration: `Zone2=9830 super-slabs (2457.50 MiB), Zone1=0 frames (0 B), HostPool=0 B, Staging=0 B`. Allocates `3,390,848` live Zone 2 slabs (`1,655.69 MiB` + `8.80 MiB` shared binary basis dictionaries = **0.01396 BPW**, representing `1,000,001,765,376` virtual parameters with `801.75 MiB` Zone 2 headroom remaining).
+
+- **Fused SRAM GEMV (`M=1` & `M=4`) vs Dense Reference:** `max_abs_err = 6.555e-08` (`< 1e-2`), `M1-vs-M4 = 0.000e+00`.
+- **Direct SMEM→Zone2 `BDI_FLOAT_F32` KV Cache:** `4,096` pages (`16.0 MiB → 6.00 MiB`, **2.67x**), `0` Zone 1 ops, `0` bit diffs.
+- **Captured CUDA Graph Parity:** `67` kernel nodes, `Tok0 M1-vs-M4 diff = 0.000e+00`, `Graph-vs-Eager diff = 0.000e+00`.
+
+| Execution Mode | ms/step | Accept | tok/s | Virt TFLOP/s | Zone2 MiB | Host MiB |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Eager CPU Loop (`67` launches, `M=1`)** | 0.591 | 1.00x | 1691.4 | 0.057 | 1664.2 | 0.0 |
+| **CUDA Graph (`M=1` Decode)** | 0.547 | 1.00x | 1827.6 | 0.061 | 1664.2 | 0.0 |
+| **CUDA Graph (`M=4` Spec Verify)** | 0.777 | 2.73x | **3517.2** | 0.173 | 1664.2 | 0.0 |
+
+`Graph speedup vs Eager (M=1): 1.08x | Speculative M=4 tok/s speedup vs M=1 Graph: 1.92x`
+
 ---
 
 ## Repository Files
@@ -146,12 +171,14 @@ Configuration: `Zone2=9830 slabs (2457.5 MiB), Zone1=32768 frames (128.0 MiB), P
 | File | Description |
 | :--- | :--- |
 | [ARCHITECTURE_v2.md](ARCHITECTURE_v2.md) | Finalized v2.0 architecture specification & hardware mapping |
+| [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md) | v3.0-pure-vram-1t math, CUDA Graph pipeline, FAT requirements & metrics |
 | [Makefile](Makefile) | Auto-detecting `nvcc` / `g++ -DVRAMX_USE_NVRTC` build system |
-| [README.md](README.md) | Architecture summary, build guide, API reference & v2.1 benchmark report |
+| [README.md](README.md) | Architecture summary, build guide, API reference & v2.1/v3.0 benchmark report |
 | [vramx_pte.cuh](vramx_pte.cuh) | 8-byte union `VramxPTE`, burst quantization & warp-private SMEM TLB |
 | [slab_alloc.cuh](slab_alloc.cuh) | 256 KiB super-slab Zone 2 allocator & epoch `DeferredFreeQueue` |
 | [bdi_codec.cuh](bdi_codec.cuh) | Order-preserving `U32`/`I32`/`F32` warp BDI compressor & decompressor |
 | [page_view.cuh](page_view.cuh) | `vramx::page_view<T>` read, Zone 1 write & `commit_smem_page` helpers |
+| [shared_basis_1t.cuh](shared_basis_1t.cuh) | Shared-Basis 1-bit dictionary + outlier slab codec & `shared_basis_gemv_64x64_warp` |
 | [runtime_kernels.cuh](runtime_kernels.cuh) | Checkout, flush, eviction-pack, prefetch-commit & epoch-reclaim GPU kernels |
 | [runtime.hpp](runtime.hpp) | Public C++ host API (`Runtime`, `buffer<T>`, `TileTask`, `TileSpan`) |
 | [runtime.cu](runtime.cu) | Host runtime, `HostSlabPool`, Zone 1/2 LRU scheduler & async DMA pipeline |
@@ -159,3 +186,4 @@ Configuration: `Zone2=9830 slabs (2457.5 MiB), Zone1=32768 frames (128.0 MiB), P
 | [test_phase2.cu](test_phase2.cu) | Phase 2 unit tests & read/compress microbenchmarks |
 | [test_phase3.cu](test_phase3.cu) | Phase 3 integration & oversubscribed host-spillover verification tests |
 | [bench_suite.cu](bench_suite.cu) | Phase 4 workload benchmarks vs `cudaMalloc`, `UM-Def` & `UM-Pref` |
+| [pure_vram_1t_engine.cu](pure_vram_1t_engine.cu) | v3.0 pure-VRAM `10^12`-param CUDA Graph decode + speculative verify engine |

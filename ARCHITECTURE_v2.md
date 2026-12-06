@@ -50,9 +50,10 @@ enum VramxResidency : uint32_t {
 };
 
 enum VramxCodec : uint32_t {
-    CODEC_RAW_4KB       = 0, // Incompressible fallback (128 x 32B bursts = 4,096 B)
-    CODEC_BDI_PACKED    = 1, // Unsigned min-subtracted Warp BDI bit-packing
-    CODEC_DELTA_XOR     = 2  // Sequential delta + XOR zero-run packing
+    CODEC_RAW_4KB      = 0, // Incompressible fallback (128 x 32B bursts = 4,096 B)
+    CODEC_BDI_PACKED   = 1, // Unsigned min-subtracted Warp BDI bit-packing
+    CODEC_DELTA_XOR    = 2, // Sequential delta + XOR zero-run packing
+    CODEC_LOWRANK_1BIT = 3  // (v3.0) Shared-Basis 1-bit dictionary + sparse FP16 outliers
 };
 
 // 8 bytes per 4 KB virtual page -> 128 MiB for 64 GiB virtual address space

@@ -274,6 +274,7 @@ struct Runtime::Impl {
     }
 
     void* host_pinned_alloc(size_t bytes) {
+        if (bytes == 0u) return nullptr;
         void* p = nullptr;
 #ifdef VRAMX_USE_NVRTC
         VRAMX_CHECK_DRV(cuMemHostAlloc(&p, bytes, 0));
@@ -293,6 +294,7 @@ struct Runtime::Impl {
     }
 
     void memset_zero(void* d_ptr, size_t bytes) {
+        if (d_ptr == nullptr || bytes == 0u) return;
 #ifdef VRAMX_USE_NVRTC
         VRAMX_CHECK_DRV(cuMemsetD8(reinterpret_cast<CUdeviceptr>(d_ptr), 0, bytes));
 #else
@@ -455,7 +457,7 @@ struct Runtime::Impl {
     // Evict up to `target_pages` cold RES_VRAM_COMPRESSED pages from Zone 2 to Host RAM
     uint32_t evict_cold_batch(uint32_t target_pages) {
         uint32_t max_cands = std::min(target_pages, cfg.max_staging_pages);
-        if (max_cands == 0u) return 0u;
+        if (cfg.host_pool_bytes == 0ull || cfg.staging_bytes == 0u || max_cands == 0u) return 0u;
 
         std::vector<uint32_t> cand_vpages;
         cand_vpages.reserve(max_cands);
@@ -924,7 +926,9 @@ void Runtime::init(const RuntimeConfig& cfg) {
     if (impl_->initialized) shutdown();
     impl_->cfg = cfg;
     if (impl_->cfg.zone1_low_watermark == 0u) {
-        impl_->cfg.zone1_low_watermark = std::max(1u, impl_->cfg.zone1_frames / 4u);
+        impl_->cfg.zone1_low_watermark = (impl_->cfg.zone1_frames > 0u)
+            ? std::max(1u, impl_->cfg.zone1_frames / 4u)
+            : 0u;
     }
     if (impl_->cfg.zone2_low_superslab_watermark == 0u) {
         impl_->cfg.zone2_low_superslab_watermark = std::max(8u, impl_->cfg.zone2_superslabs / 8u);
@@ -1033,30 +1037,38 @@ void Runtime::init(const RuntimeConfig& cfg) {
     impl_->d_fail_tmp = impl_->dev_alloc<uint32_t>(1);
     impl_->memset_zero(impl_->d_fail_tmp, sizeof(uint32_t));
 
-    // Double-buffered prefetch & scratch staging
-    for (int i = 0; i < 2; ++i) {
-        impl_->h_prefetch_staging[i] = static_cast<uint8_t*>(
-            impl_->host_pinned_alloc(impl_->cfg.staging_bytes));
-        impl_->d_prefetch_staging[i] = impl_->dev_alloc<uint8_t>(impl_->cfg.staging_bytes);
-        impl_->h_prefetch_meta[i] = static_cast<PrefetchMeta*>(
-            impl_->host_pinned_alloc(impl_->cfg.max_staging_pages * sizeof(PrefetchMeta)));
-        impl_->d_prefetch_meta[i] = impl_->dev_alloc<PrefetchMeta>(impl_->cfg.max_staging_pages);
+    // Double-buffered prefetch & scratch staging (skipped when 0-RAM pure-VRAM mode disables staging)
+    if (impl_->cfg.staging_bytes > 0u && impl_->cfg.max_staging_pages > 0u) {
+        for (int i = 0; i < 2; ++i) {
+            impl_->h_prefetch_staging[i] = static_cast<uint8_t*>(
+                impl_->host_pinned_alloc(impl_->cfg.staging_bytes));
+            impl_->d_prefetch_staging[i] = impl_->dev_alloc<uint8_t>(impl_->cfg.staging_bytes);
+            impl_->h_prefetch_meta[i] = static_cast<PrefetchMeta*>(
+                impl_->host_pinned_alloc(impl_->cfg.max_staging_pages * sizeof(PrefetchMeta)));
+            impl_->d_prefetch_meta[i] = impl_->dev_alloc<PrefetchMeta>(impl_->cfg.max_staging_pages);
+        }
     }
 
-    impl_->checkout_ops_cap = std::max(4096u, impl_->cfg.zone1_frames);
+    impl_->checkout_ops_cap = (impl_->cfg.zone1_frames > 0u)
+        ? std::max(4096u, impl_->cfg.zone1_frames) : 0u;
     impl_->d_checkout_ops = impl_->dev_alloc<CheckoutOp>(impl_->checkout_ops_cap);
-    impl_->flush_ops_cap = std::max(4096u, impl_->cfg.zone1_frames);
+    impl_->flush_ops_cap = (impl_->cfg.zone1_frames > 0u)
+        ? std::max(4096u, impl_->cfg.zone1_frames) : 0u;
     impl_->d_flush_ops = impl_->dev_alloc<FlushOp>(impl_->flush_ops_cap);
     impl_->d_flush_results = impl_->dev_alloc<FlushResult>(impl_->flush_ops_cap);
 
-    impl_->h_evict_staging = static_cast<uint8_t*>(impl_->host_pinned_alloc(impl_->cfg.staging_bytes));
-    impl_->d_evict_staging = impl_->dev_alloc<uint8_t>(impl_->cfg.staging_bytes);
-    impl_->h_evict_meta = static_cast<EvictMeta*>(
-        impl_->host_pinned_alloc(impl_->cfg.max_staging_pages * sizeof(EvictMeta)));
-    impl_->d_evict_meta = impl_->dev_alloc<EvictMeta>(impl_->cfg.max_staging_pages);
-    impl_->d_cand_vpages = impl_->dev_alloc<uint32_t>(impl_->cfg.max_staging_pages);
-    impl_->d_evict_used_bytes = impl_->dev_alloc<uint32_t>(1);
-    impl_->d_evict_commit_ops = impl_->dev_alloc<EvictCommitOp>(impl_->cfg.max_staging_pages);
+    if (impl_->cfg.host_pool_bytes > 0ull && impl_->cfg.staging_bytes > 0u &&
+        impl_->cfg.max_staging_pages > 0u) {
+        impl_->h_evict_staging = static_cast<uint8_t*>(
+            impl_->host_pinned_alloc(impl_->cfg.staging_bytes));
+        impl_->d_evict_staging = impl_->dev_alloc<uint8_t>(impl_->cfg.staging_bytes);
+        impl_->h_evict_meta = static_cast<EvictMeta*>(
+            impl_->host_pinned_alloc(impl_->cfg.max_staging_pages * sizeof(EvictMeta)));
+        impl_->d_evict_meta = impl_->dev_alloc<EvictMeta>(impl_->cfg.max_staging_pages);
+        impl_->d_cand_vpages = impl_->dev_alloc<uint32_t>(impl_->cfg.max_staging_pages);
+        impl_->d_evict_used_bytes = impl_->dev_alloc<uint32_t>(1);
+        impl_->d_evict_commit_ops = impl_->dev_alloc<EvictCommitOp>(impl_->cfg.max_staging_pages);
+    }
 
     // Pinned host compressed slab pool
     if (impl_->cfg.host_pool_bytes > 0ull) {
@@ -1419,23 +1431,37 @@ void* Runtime::compile_cuda_module(const std::string& cu_file_path) {
     std::string rt_k_src = load_text_file(impl_->cfg.source_dir + "/runtime_kernels.cuh");
     std::string user_src = load_text_file(cu_file_path);
 
-    const char* hdr_names[5] = {
+    std::vector<const char*> hdr_names = {
         "vramx_pte.cuh", "slab_alloc.cuh", "bdi_codec.cuh", "page_view.cuh", "runtime_kernels.cuh"
     };
-    const char* hdr_srcs[5] = {
+    std::vector<const char*> hdr_srcs = {
         pte_src.c_str(), slab_src.c_str(), bdi_src.c_str(), pv_src.c_str(), rt_k_src.c_str()
     };
+    std::string sb_src;
+    {
+        std::ifstream ifs_sb(impl_->cfg.source_dir + "/shared_basis_1t.cuh", std::ios::binary);
+        if (ifs_sb) {
+            std::ostringstream oss_sb;
+            oss_sb << ifs_sb.rdbuf();
+            sb_src = oss_sb.str();
+            hdr_names.push_back("shared_basis_1t.cuh");
+            hdr_srcs.push_back(sb_src.c_str());
+        }
+    }
 
     nvrtcProgram prog{};
     VRAMX_CHECK_NVRTC(nvrtcCreateProgram(
-        &prog, user_src.c_str(), cu_file_path.c_str(), 5, hdr_srcs, hdr_names));
+        &prog, user_src.c_str(), cu_file_path.c_str(),
+        static_cast<int>(hdr_names.size()), hdr_srcs.data(), hdr_names.data()));
+    std::string inc_opt = "-I" + impl_->cfg.source_dir;
     const char* opts[] = {
         "--gpu-architecture=sm_86",
         "--std=c++17",
         "-lineinfo",
-        "-DVRAMX_DEVICE_ONLY"
+        "-DVRAMX_DEVICE_ONLY",
+        inc_opt.c_str()
     };
-    nvrtcResult comp = nvrtcCompileProgram(prog, 4, opts);
+    nvrtcResult comp = nvrtcCompileProgram(prog, 5, opts);
     size_t log_sz = 0;
     VRAMX_CHECK_NVRTC(nvrtcGetProgramLogSize(prog, &log_sz));
     if (log_sz > 1) {
@@ -1464,6 +1490,26 @@ void Runtime::unload_cuda_module(void* module_handle) {
     }
 }
 
+void* Runtime::get_kernel_function(void* module_handle, const char* kernel_name) {
+    CUmodule mod = reinterpret_cast<CUmodule>(module_handle);
+    CUfunction fn{};
+    VRAMX_CHECK_DRV(cuModuleGetFunction(&fn, mod, kernel_name));
+    return reinterpret_cast<void*>(fn);
+}
+
+void Runtime::launch_function(
+        void* fn_handle,
+        uint32_t grid_x,
+        uint32_t block_x,
+        uint32_t shared_bytes,
+        void* stream_handle,
+        void** args) {
+    CUfunction fn = reinterpret_cast<CUfunction>(fn_handle);
+    CUstream stream = reinterpret_cast<CUstream>(stream_handle);
+    VRAMX_CHECK_DRV(cuLaunchKernel(
+        fn, grid_x, 1, 1, block_x, 1, 1, shared_bytes, stream, args, nullptr));
+}
+
 void Runtime::launch_kernel(
         void* module_handle,
         const char* kernel_name,
@@ -1472,12 +1518,8 @@ void Runtime::launch_kernel(
         uint32_t shared_bytes,
         void* stream_handle,
         void** args) {
-    CUmodule mod = reinterpret_cast<CUmodule>(module_handle);
-    CUfunction fn{};
-    VRAMX_CHECK_DRV(cuModuleGetFunction(&fn, mod, kernel_name));
-    CUstream stream = reinterpret_cast<CUstream>(stream_handle);
-    VRAMX_CHECK_DRV(cuLaunchKernel(
-        fn, grid_x, 1, 1, block_x, 1, 1, shared_bytes, stream, args, nullptr));
+    void* fn_handle = get_kernel_function(module_handle, kernel_name);
+    launch_function(fn_handle, grid_x, block_x, shared_bytes, stream_handle, args);
 }
 #endif
 

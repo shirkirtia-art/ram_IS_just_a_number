@@ -14,6 +14,7 @@ HEADERS := \
 	$(SRC_DIR)/slab_alloc.cuh \
 	$(SRC_DIR)/bdi_codec.cuh \
 	$(SRC_DIR)/page_view.cuh \
+	$(SRC_DIR)/shared_basis_1t.cuh \
 	$(SRC_DIR)/runtime_kernels.cuh \
 	$(SRC_DIR)/runtime.hpp
 
@@ -21,7 +22,8 @@ TARGETS := \
 	$(BIN_DIR)/test_phase1 \
 	$(BIN_DIR)/test_phase2 \
 	$(BIN_DIR)/test_phase3 \
-	$(BIN_DIR)/bench_suite
+	$(BIN_DIR)/bench_suite \
+	$(BIN_DIR)/pure_vram_1t_engine
 
 ifeq ($(USE_NVRTC),1)
   CXX ?= g++
@@ -48,7 +50,7 @@ else
   COMPILE_TWO = $(NVCC) $(NVCCFLAGS) $(1) $(2) -o $@
 endif
 
-.PHONY: all clean test bench test_phase1 test_phase2 test_phase3 bench_suite info
+.PHONY: all clean test bench 1t-vram-bench test_phase1 test_phase2 test_phase3 bench_suite pure_vram_1t_engine info
 
 all: $(TARGETS)
 
@@ -56,6 +58,7 @@ test_phase1: $(BIN_DIR)/test_phase1
 test_phase2: $(BIN_DIR)/test_phase2
 test_phase3: $(BIN_DIR)/test_phase3
 bench_suite: $(BIN_DIR)/bench_suite
+pure_vram_1t_engine: $(BIN_DIR)/pure_vram_1t_engine
 
 $(BIN_DIR)/test_phase1: $(SRC_DIR)/test_phase1.cu $(HEADERS)
 	@mkdir -p $(BIN_DIR)
@@ -73,6 +76,10 @@ $(BIN_DIR)/bench_suite: $(SRC_DIR)/runtime.cu $(SRC_DIR)/bench_suite.cu $(HEADER
 	@mkdir -p $(BIN_DIR)
 	$(call COMPILE_TWO,$(SRC_DIR)/runtime.cu,$(SRC_DIR)/bench_suite.cu)
 
+$(BIN_DIR)/pure_vram_1t_engine: $(SRC_DIR)/runtime.cu $(SRC_DIR)/pure_vram_1t_engine.cu $(HEADERS)
+	@mkdir -p $(BIN_DIR)
+	$(call COMPILE_TWO,$(SRC_DIR)/runtime.cu,$(SRC_DIR)/pure_vram_1t_engine.cu)
+
 test: $(BIN_DIR)/test_phase1 $(BIN_DIR)/test_phase2 $(BIN_DIR)/test_phase3
 	$(BIN_DIR)/test_phase1
 	$(BIN_DIR)/test_phase2
@@ -80,6 +87,9 @@ test: $(BIN_DIR)/test_phase1 $(BIN_DIR)/test_phase2 $(BIN_DIR)/test_phase3
 
 bench: $(BIN_DIR)/bench_suite
 	$(BIN_DIR)/bench_suite
+
+1t-vram-bench: $(BIN_DIR)/pure_vram_1t_engine
+	$(BIN_DIR)/pure_vram_1t_engine
 
 info:
 	@echo "SRC_DIR=$(SRC_DIR)"
