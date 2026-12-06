@@ -94,14 +94,14 @@ Evaluated on a strict non-overlapping train/validation corpus split (`2,048 B` s
 
 ## 3. Open Problems & Roadmap
 
-Detailed issue specifications live in [ROADMAP_ISSUES.md](ROADMAP_ISSUES.md):
+Detailed issue specifications are tracked in [GitHub Issues](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues):
 
-1. **[Issue #1 — True Equal-Bytes Shootout](ROADMAP_ISSUES.md#issue-1--true-equal-bytes-shootout-fatste-macroslab-vs-narrower-converged-dense-4-bit):** Benchmark `FAT+STE SharedBasisMacroSlab` directly against narrower converged dense 4-bit models matching the exact linear-layer and total checkpoint byte budgets.
-2. **[Issue #2 — Real Pretrained Checkpoint Eval](ROADMAP_ISSUES.md#issue-2--real-pretrained-checkpoint-evaluation-smollm2-135m-qwen25-05b-over-held-out-prose):** Run `--post-hoc-hf` and lightweight recovery on cached `SmolLM2-135M` / `Qwen2.5-0.5B` weights over held-out English prose.
-3. **[Issue #3 — Tier-3 NVMe Slab Paging (`io_uring`)](ROADMAP_ISSUES.md#issue-3--tier-3-nvme-slab-paging-io_uring-across-vram--system-ram--nvme-ssd):** Extend `HostSlabPool` across VRAM ↔ System RAM ↔ NVMe SSD asynchronously.
-4. **[Issue #4 — `nvcc` Build Path & CI](ROADMAP_ISSUES.md#issue-4--nvcc-build-path-verification--ci-workflows):** Compile and verify `#else` (`nvcc`) branches and automate build checks.
-5. **[Issue #5 — Compute-for-VRAM Scaling](ROADMAP_ISSUES.md#issue-5--compute-for-vram-scaling-looped--recursive-weight-tied-architectures):** Explore looped/recursive weight-tied blocks trading SRAM compute depth for static weight storage.
-6. **[Issue #6 — In-VRAM & High-Entropy Fast Paths](ROADMAP_ISSUES.md#issue-6--in-vram--high-entropy-fast-paths-23-gib--codec_raw_4kb-overhead-reduction):** Reduce lookup/fallback latency on `2–3 GiB` working sets and `CODEC_RAW_4KB` buffers.
+1. **[Issue #1 — True Equal-Bytes Shootout](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/1):** Benchmark `FAT+STE SharedBasisMacroSlab` directly against narrower converged dense 4-bit models matching the exact linear-layer and total checkpoint byte budgets.
+2. **[Issue #2 — Real Pretrained Checkpoint Eval](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/2):** Run `--post-hoc-hf` and lightweight recovery on cached `SmolLM2-135M` / `Qwen2.5-0.5B` weights over held-out English prose.
+3. **[Issue #3 — Tier-3 NVMe Slab Paging (`io_uring`)](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/3):** Extend `HostSlabPool` across VRAM ↔ System RAM ↔ NVMe SSD asynchronously.
+4. **[Issue #4 — `nvcc` Build Path & CI](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/4):** Compile and verify `#else` (`nvcc`) branches and automate build checks.
+5. **[Issue #5 — Compute-for-VRAM Scaling](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/5):** Explore looped/recursive weight-tied blocks trading SRAM compute depth for static weight storage.
+6. **[Issue #6 — In-VRAM & High-Entropy Fast Paths](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/6):** Reduce lookup/fallback latency on `2–3 GiB` working sets and `CODEC_RAW_4KB` buffers.
 
 ---
 
