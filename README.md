@@ -16,6 +16,33 @@ Open-source CUDA **compressed virtual-memory & slab-paging runtime (`libvramx`)*
 - **Inline Warp BDI + Zero-Page Elision (`bdi_codec.cuh`, `page_view.cuh`):** Order-preserving `U32`/`I32`/`F32` min-subtracted delta bit-packing achieves **`2.67x–10.67x`** on structured/sparse pages, commits directly from Shared Memory into Zone 2 (`commit_smem_page`), and falls back cleanly to `CODEC_RAW_4KB` (`1.00x`, direct `T*` bypass) on high-entropy pages.
 - **Decoupled Copy-Stream Eviction (`runtime.cu`, `runtime_kernels.cuh`):** Separates cold-eviction deferred frees (`d_evict_df_queues` + `reclaim_evict_deferred_on_copy`) onto `copy_stream` inside `ensure_zone2_headroom`, avoiding unnecessary `compute_stream`/`copy_stream` stalls during asynchronous spillover.
 
+### Architecture & Execution Flowchart
+
+```mermaid
+flowchart TB
+    subgraph Host["Inter-Batch Paging Pipeline (runtime.cu)"]
+        direction LR
+        S["Runtime::submit(tasks)"] --> P["Partition PreparedBatches"]
+        P --> CPY["copy_stream: ensure_zone2_headroom & H2D prefetch b+1"]
+        CPY -->|"zero-stall copy queue"| EV["evict_cold_batch -> HostSlabPool (RES_HOST_BACKED)"]
+        CPY -->|"copy event ready"| CMP["compute_stream: checkout_batch_to_zone1 & launch batch b"]
+        CMP --> REC["wait batch b -> reclaim_deferred_epoch & flush_zone1_internal"]
+    end
+
+    subgraph Dev["Device Warp Read Path (page_view::acquire_read)"]
+        direction TB
+        TLB["warp_tlb_lookup: 16-entry WarpTlbEntry SMEM TLB"] -->|"hit / uint4 miss fill"| PTE["Check VramxPTE::residency()"]
+        PTE -->|"RES_ZONE1_ACTIVE"| Z1["Direct global ptr: zone1_ptr"]
+        PTE -->|"RES_ZERO_ELIDED"| Z0["warp_zero_4kb_smem (0 B Zone 2)"]
+        PTE -->|"RES_VRAM_COMPRESSED"| COD["Check VramxPTE::codec()"]
+        COD -->|"CODEC_RAW_4KB"| RAW["Direct global ptr: zone2_ptr"]
+        COD -->|"CODEC_BDI_PACKED"| BDI["decompress_bdi_page -> 4 KB SMEM scratch"]
+        PTE -->|"RES_HOST_BACKED"| ERR["Error ok=false (must prefetch first)"]
+    end
+
+    CMP --> TLB
+```
+
 ### Verified Phase 4 RTX 2050 Benchmarks (`make bench`: Wins AND Losses)
 
 Measured on RTX 2050 (`4 GB` VRAM, `Zone2=2457.5 MiB`, `Zone1=128.0 MiB`, `HostCap=6.0 GiB`). Every `libvramx` run verified bit-exact hash parity (`0` diffs) against `Native cudaMalloc`, default `cudaMallocManaged` (`UM-Def`), and advised/prefetched `cudaMallocManaged` (`UM-Pref`):
