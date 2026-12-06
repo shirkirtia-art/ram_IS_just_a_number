@@ -94,8 +94,6 @@ Evaluated on a strict non-overlapping train/validation corpus split (`2,048 B` s
 
 ## 3. Open Problems & Roadmap
 
-Detailed issue specifications are tracked in [GitHub Issues](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues):
-
 1. **[Issue #1 — True Equal-Bytes Shootout](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/1):** Benchmark `FAT+STE SharedBasisMacroSlab` directly against narrower converged dense 4-bit models matching the exact linear-layer and total checkpoint byte budgets.
 2. **[Issue #2 — Real Pretrained Checkpoint Eval](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/2):** Run `--post-hoc-hf` and lightweight recovery on cached `SmolLM2-135M` / `Qwen2.5-0.5B` weights over held-out English prose.
 3. **[Issue #3 — Tier-3 NVMe Slab Paging (`io_uring`)](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/3):** Extend `HostSlabPool` across VRAM ↔ System RAM ↔ NVMe SSD asynchronously.
