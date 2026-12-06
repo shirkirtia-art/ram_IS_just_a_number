@@ -1,0 +1,33 @@
+# Build outputs
+/build/
+*.o
+*.a
+*.so
+*.so.*
+test_phase1
+test_phase2
+test_phase3
+bench_suite
+
+# CUDA compilation & profiling artifacts
+*.cubin
+*.fatbin
+*.ptx
+*.cudafe1.*
+*.module_id
+*.reg.c
+*.i
+*.ii
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+
+# Workspace metadata & large vendor reference PDFs
+.chat.txt
+notes/*.pdf
+
+# Editor / OS temp files
+*.swp
+*.swo
+*~
+.DS_Store
