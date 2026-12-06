@@ -17,7 +17,7 @@
 
 ## 2. Target Hardware Baseline & VRAM Partitioning
 
-Grounded in the **NVIDIA RTX 2050 (4 GB, 64-bit GDDR6, Ampere `sm_86`)** physical array layout ([RTX_2050_VRAM_Notes.md](file:///home/ciphyrtech/RAM/RTX_2050_VRAM_Notes.md)):
+Grounded in the **NVIDIA RTX 2050 (4 GB, 64-bit GDDR6, Ampere `sm_86`)** physical array layout ([RTX_2050_VRAM_Notes.md](RTX_2050_VRAM_Notes.md)):
 - **Minimum GDDR6 column burst:** `32 bytes` (`16n` prefetch over 16-bit channel).
 - **DRAM row buffer (page) size:** `4,096 bytes` (`4 KB`).
 
@@ -31,7 +31,7 @@ The 4,096 MiB physical VRAM pool is partitioned explicitly at runtime initializa
 | **Allocator & Runtime Metadata** | **~32–64 MiB** | Super-slab headers, hierarchical free bitmaps, and epoch deferred-free queues |
 | **CUDA Driver / Display Reserve** | **~800–1,000 MiB** | CUDA context, kernel binaries, display/WDDM/X11 overhead, and pinned staging buffers |
 
-> **Effective Pure-VRAM Capacity:** Subtracting runtime reserves, Zone 1, and metadata leaves **~2.4 GiB** in Zone 2. At realistic **2×–4×** lossless compression on structured numeric/sparse workloads, `libvramx` holds **~4.5 GB–10 GB** purely inside VRAM before spilling to System RAM, and scales to **32 GB–64 GB** via tiered host backing.
+> **Effective Pure-VRAM Capacity:** Subtracting runtime reserves, Zone 1, and metadata leaves **~2.4 GiB** in Zone 2. On compressible numeric/sparse workloads (`2×–4×` measured BDI ratios), `libvramx` holds **~4.5 GB–10 GB** purely inside VRAM before spilling to System RAM, and scales to **12+ GB** via tiered host backing. High-entropy / already-dense data (`1.0×` ratio) triggers `CODEC_RAW_4KB` with no capacity multiplication.
 
 ---
 
@@ -226,6 +226,8 @@ All benchmarks (parallel partitioned radix sort, 3D finite-difference stencils, 
 | **SMEM TLB Efficiency** | `WarpTlbEntry` hit rate + `dram__bytes_read.sum` | **>85% SMEM TLB hit rate** on tiled stencils & bucketed frontiers |
 | **PCIe Byte Reduction** | Nsight Systems (`nsys`) PCIe counters vs. `cudaMemPrefetchAsync` | **40%–75% less PCIe traffic** at `6 GB – 16 GB` compressible working sets |
 | **End-to-End Speedup** | Wall-clock kernel + DMA time (`8 GB – 24 GB` dataset) | **1.5×–3.5× faster** on compressible/sparse sets; **~10% parity** below `~2.4 GiB` & above `~4 GiB` |
+
+> **Design Targets vs. Measured Phase 4 Results:** The table above reflects the original v2.0 planning targets. See [README.md](README.md) for measured RTX 2050 benchmarks: native `cudaMalloc` (and `UM-Pref`) leads on in-VRAM (`<= 3 GiB`) and incompressible data (`0.04x–0.17x`), while `libvramx` beats `UM-Pref` across tested over-VRAM (`>= 6.0 GiB`) compressible workloads (`1.90x` on `6 GiB` 3D Jacobi, `2.13x` on `12 GiB` Radix Sort, and `153.25x` on `12 GiB` Graph Traversal).
 
 ---
 

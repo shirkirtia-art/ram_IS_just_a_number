@@ -1,14 +1,14 @@
-# `libvramx` v3.3 — Honest Baseline, Compressed Virtual VRAM & Pool-Scale Macro-Tile Data-Path
+# `libvramx` v3.3 — Compressed GPU Virtual Memory & Macro-Tile Data-Path Framing
 
 ## 1. Honest Scope, Primary Contribution & Hardware Constraints
 
-`libvramx` targets a **4 GB NVIDIA RTX 2050 (`sm_86`)** and clearly separates two distinct layers:
+`libvramx` targets a **4 GB NVIDIA RTX 2050 (`sm_86`)** (compiled and verified via `NVRTC`, `-DVRAMX_USE_NVRTC`) and strictly separates two layers:
 
-1. **Primary Contribution — Compressed GPU Virtual-Memory Runtime (`v2.1` / `v3.x`):**
-   Whole-4 KB-page warp BDI compression, direct SMEM-to-Zone-2 commits (`commit_smem_page`), and double-buffered host spillover extend effective VRAM working sets to `2.0–12.0 GiB` on a `4 GB` GPU. Native `cudaMalloc` (and prefetched Unified Memory) wins whenever data fits inside physical `4 GB` VRAM or is incompressible; `libvramx` wins on **all tested over-VRAM (`>= 6.0 GiB`) compressible workloads** by eliminating Unified Memory PCIe page-fault thrashing (`153.25x` over `UM-Pref` on `12.0 GiB` Graph Traversal, `2.13x` on `12.0 GiB` Radix Sort, `1.90x` on `6.0 GiB` 3D Jacobi Stencil, `1.01x` on `12.0 GiB` 3D Jacobi Stencil).
+1. **Primary Verified Contribution — Compressed GPU Virtual-Memory Runtime (`v2.1` / `v3.x`):**
+   Whole-4 KB-page warp BDI compression, direct SMEM-to-Zone-2 commits (`commit_smem_page`), and double-buffered host spillover extend effective working sets to `2.0–12.0 GiB` on a `4 GB` GPU. Native `cudaMalloc` (and prefetched Unified Memory) wins whenever data fits inside physical `4 GB` VRAM (`<= 3 GiB`) or is incompressible (`0.04x–0.17x` on random noise); `libvramx` leads across **tested over-VRAM (`>= 6.0 GiB`) compressible workloads** by preventing Unified Memory PCIe page-fault thrashing (`153.25x` over `UM-Pref` on `12.0 GiB` Graph Traversal, `2.13x` on `12.0 GiB` Radix Sort, `1.90x` on `6.0 GiB` 3D Jacobi Stencil, `1.01x` on `12.0 GiB` 3D Jacobi Stencil).
    - **Decoupled Headroom & Overlapped Prefetch (`v3.3`, `runtime.cu`):** `evict_cold_batch` uses a dedicated copy-stream `d_evict_df_queues` and `reclaim_evict_deferred_on_copy` inside `ensure_zone2_headroom`, avoiding full `sync_compute()` / `sync_copy()` serialization unless cold eviction yields zero candidates and a specific batch `compute_done` event must settle (cutting `12.0 GiB` Radix Sort latency from `8.11 s` to `5.52 s` and `12.0 GiB` Jacobi Stencil from `4.26 s` to `3.55 s`).
-2. **Pool-Scale `512x512` Macro-Tile Data-Path & Calibration Suite (`v3.3-honest-baseline`):**
-   Allocates a `3,814,698`-slab pool (`1,862.65 MiB` physical Zone 2 payload, **`1.0000 x 10^12` logical parameters** at `0.015625 BPW` = `512 B` per `512x512` matrix) with strict `host_pool_bytes = 0 B`, `staging_bytes = 0 B`, and `zone1_frames = 0`. Per decoded token, `64` sequential layers route `449` active slabs (**`117.7M` active logical weights / `224.5 KiB` read per token**) inside a `194`-node CUDA Graph.
+2. **Experimental Research Track — Pool-Scale `512x512` Macro-Tile Data-Path Demo (`v3.3-honest-baseline`):**
+   Allocates a `3,814,698`-slab pool (`1,862.65 MiB` physical Zone 2 payload = **`15.6 Gbit` stored entropy / bit budget equivalent to a `~3.9B` 4-bit model**, representing `1.0000 x 10^12` logical entries at `0.015625 BPW` = `512 B` per `512x512` matrix) with strict `host_pool_bytes = 0 B`, `staging_bytes = 0 B`, and `zone1_frames = 0`. Per decoded token, `64` sequential layers route `449` active slabs (**`117.7M` active logical weights / `224.5 KiB` read per token**) inside a `194`-node CUDA Graph. This is a **data-path & throughput prototype, not a trained 1T LLM**.
    - **Latency-Bound Regime:** On the RTX 2050, `~2.8 Exec GFLOP/s` (`M=1`, `3.39 ms/step`) and `~10.8 Exec GFLOP/s` (`M=4`, `3.51 ms/step`, `+3.6%` step overhead) reflect **kernel-launch / sequential dependency latency** across `194` graph nodes rather than compute-saturated execution.
 
 ---
@@ -32,5 +32,5 @@ Under the **exact same `1,862.6 MiB` VRAM byte budget (`0 B` Host RAM)**:
 ## 3. Disjoint Calibration, Post-Hoc HF Streaming & Parity (`tools/calibrate_and_verify.py`)
 
 1. **Leak-Free Train/Validation Protocol:** Corpus files are sliced into `2,048`-byte chunks separated by `256`-byte guard bands, partitioned strictly `80% train / 20% val` (`global_blk_idx % 5 == 0`), deduplicated against 64-byte substring overlap, with Hessian calibration sampled exclusively from `train_seqs`.
-2. **Converged Dense Baseline Comparison:** Dense FP32 trains cleanly (`fat_mix = 0.0`, cosine LR) to `Val PPL = 11.303`, outperforming quantized variants honestly (`Post-Hoc Macro 0.0156 BPW = 221.115`, `Q4 Equal-Bytes 512 B = 245.133`, `FAT+STE Macro = 15.701`, `Q4 Full-Tile 128 KiB = 11.450`).
+2. **Converged Dense Baseline Comparison:** Dense FP32 trains cleanly (`fat_mix = 0.0`, cosine LR) to `Val PPL = 10.410`, outperforming quantized variants honestly (`Post-Hoc Macro 0.0156 BPW = 514.232`, `Q4 Equal-Bytes 512 B = 262.075`, `FAT+STE Macro = 15.438`, `Q4 Full-Tile 128 KiB = 10.485`).
 3. **Zero-Retrain `--post-hoc-hf` Mode:** Streams single or sharded `.safetensors` HF Llama/SmolLM2/Qwen2 checkpoints layer-by-layer onto `4 GB` VRAM (padded cleanly to `512` multiples, GQA/tied embeddings, optional `tokenizer.json`, exact `0.0` FP8 scales on padding blocks), reporting per-layer reconstruction metrics and C++/CUDA parity (`max_abs_err <= 2.6e-6`, `MinLayerCos = 1.000000`).

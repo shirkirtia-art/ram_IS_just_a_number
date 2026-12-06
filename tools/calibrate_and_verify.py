@@ -1325,10 +1325,21 @@ def print_equal_bytes_summary(title: str, stats: dict, ppl_dense: float, ppl_mac
         )
 
 
+def _default_bin_dir() -> str:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    build_dir = os.path.join(repo_root, "build")
+    if os.path.isfile(os.path.join(build_dir, "pure_vram_1t_engine")):
+        return build_dir
+    if os.path.isfile("/tmp/vramx/pure_vram_1t_engine"):
+        return "/tmp/vramx"
+    return build_dir
+
+
 def main() -> None:
+    default_bin = _default_bin_dir()
     ap = argparse.ArgumentParser(description="libvramx v3.3 Calibration, Post-Hoc HF & Equal-Bytes Verifier")
-    ap.add_argument("--out", default="/tmp/vramx/calibrated_v33.vramx1t", help="Output .vramx1t path")
-    ap.add_argument("--engine", default="/tmp/vramx/pure_vram_1t_engine", help="Compiled pure_vram_1t_engine binary")
+    ap.add_argument("--out", default=os.path.join(default_bin, "calibrated_v33.vramx1t"), help="Output .vramx1t path")
+    ap.add_argument("--engine", default=os.path.join(default_bin, "pure_vram_1t_engine"), help="Compiled pure_vram_1t_engine binary")
     ap.add_argument("--post-hoc-hf", default="", help="Local HF CausalLM directory for zero-retrain post-hoc test")
     ap.add_argument("--hf-dir", default="", help="Alias for --post-hoc-hf")
     ap.add_argument("--post-hoc-pt", default="", help="Local PyTorch checkpoint state_dict for zero-retrain post-hoc test")

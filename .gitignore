@@ -31,6 +31,12 @@ __pycache__/
 .chat.txt
 notes/*.pdf
 
+# Checkpoints & local temporary outputs
+*.vramx1t
+/tmp/vramx/
+tmp/
+.venv/
+
 # Editor / OS temp files
 *.swp
 *.swo
