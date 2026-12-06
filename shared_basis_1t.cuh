@@ -9,11 +9,16 @@
 
 namespace vramx {
 
-constexpr uint32_t VRAMX_SB1T_MAGIC = 0x53423154u; // "SB1T"
-constexpr uint32_t VRAMX_SB1T_DIM = 64u;           // 64x64 micro-expert tile (4,096 weights)
-constexpr uint32_t VRAMX_SB1T_MAX_RANK = 16u;
-constexpr uint32_t VRAMX_SB1T_MAX_OUTLIERS = 32u;
-constexpr uint32_t VRAMX_SB1T_BURSTS = 16u;        // 16 x 32 B = 512 B per slab
+// True 512x512 Macro-Tile Shared-Basis Parameters (416 B payload quantized to 16 bursts = 512 B)
+// 4,096 stored bits / 262,144 actual weights = 0.015625 bits/weight (no virtual multipliers).
+constexpr uint32_t VRAMX_SB512_MAGIC = 0x53423532u; // "SB52"
+constexpr uint32_t VRAMX_SB512_DIM = 512u;
+constexpr uint32_t VRAMX_SB512_BASIS_WORDS = 8u;    // 8 x uint64_t = 512 bits per basis vector
+constexpr uint32_t VRAMX_SB512_DICT_K = 1024u;      // 1,024 pairs = 128 KiB total in VRAM
+constexpr uint32_t VRAMX_SB512_MAX_RANK = 8u;
+constexpr uint32_t VRAMX_SB512_MAX_OUTLIERS = 48u;
+constexpr uint32_t VRAMX_SB512_NUM_SCALES = 32u;    // Block-of-16 channel scales (512 / 16 = 32)
+constexpr uint32_t VRAMX_SB512_BURSTS = 16u;        // 16 x 32 B = 512 B allocated in Zone 2
 
 // Portable IEEE-754 binary16 <-> float32 helpers without <cuda_fp16.h>
 VRAMX_HD float fp16_to_f32(uint16_t h) {
@@ -91,97 +96,180 @@ VRAMX_HD uint16_t f32_to_fp16(float f) {
 #endif
 }
 
-// Global 1-bit binary basis dictionaries pinned once in Zone 2 VRAM (~8.8 MiB).
-// Each uint64_t stores 64 coordinates in {-1, +1} (bit=1 -> +1.0f, bit=0 -> -1.0f).
+// Portable OCP FP8 E4M3FN <-> float32 helpers (bias=7; exp=15,mant=7 is NaN; satfinite +-448.0).
+// Pure integer bit-manipulation works identically on sm_86 host and NVRTC/nvcc device code.
+VRAMX_HD float fp8_e4m3_to_f32(uint8_t h) {
+    uint32_t sign = static_cast<uint32_t>(h & 0x80u) << 24;
+    uint32_t exp = (h >> 3) & 0x0Fu;
+    uint32_t mant = h & 0x07u;
+    uint32_t bits = 0u;
+    if (exp == 15u && mant == 7u) {
+        bits = sign | 0x7FC00000u;
+    } else if (exp == 0u) {
+        if (mant != 0u) {
+            int e = -1;
+            uint32_t m = mant;
+            do {
+                e++;
+                m <<= 1;
+            } while ((m & 0x08u) == 0u);
+            mant = m & 0x07u;
+            bits = sign | (static_cast<uint32_t>(127 - 7 - e) << 23) | (mant << 20);
+        } else {
+            bits = sign;
+        }
+    } else {
+        bits = sign | ((exp + 120u) << 23) | (mant << 20);
+    }
+#if defined(__CUDA_ARCH__) || defined(__CUDACC_RTC__)
+    return __int_as_float(static_cast<int>(bits));
+#else
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+#endif
+}
+
+VRAMX_HD uint8_t f32_to_fp8_e4m3(float f) {
+#if defined(__CUDA_ARCH__) || defined(__CUDACC_RTC__)
+    uint32_t bits = static_cast<uint32_t>(__float_as_int(f));
+#else
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+#endif
+    uint32_t sign = (bits >> 24) & 0x80u;
+    uint32_t f_exp = (bits >> 23) & 0xFFu;
+    uint32_t f_mant = bits & 0x007FFFFFu;
+
+    if (f_exp == 0xFFu) {
+        // NaN -> 0x7F/0xFF; +-Inf saturates cleanly to max finite +-448.0 (0x7E/0xFE)
+        return static_cast<uint8_t>(sign | (f_mant != 0u ? 0x7Fu : 0x7Eu));
+    }
+
+    int32_t exp = static_cast<int32_t>(f_exp) - 127 + 7;
+    if (exp <= 0) {
+        // Subnormals represent 2^-9 * mant (biased exp = -2); half-way rounding at 2^-10 (exp = -3)
+        if (exp < -3) return static_cast<uint8_t>(sign);
+        uint32_t sig = 0x00800000u | f_mant;
+        uint32_t shift = static_cast<uint32_t>(21 - exp);
+        uint32_t m8 = sig >> shift;
+        uint32_t rem = sig & ((1u << shift) - 1u);
+        uint32_t mid = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (m8 & 1u))) {
+            m8++;
+        }
+        return static_cast<uint8_t>(sign | m8);
+    }
+
+    if (exp > 15) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+
+    uint32_t m3 = f_mant >> 20;
+    uint32_t rem = f_mant & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (m3 & 1u))) {
+        m3++;
+        if (m3 == 8u) {
+            m3 = 0u;
+            exp++;
+        }
+    }
+    if (exp > 15 || (exp == 15 && m3 >= 7u)) {
+        return static_cast<uint8_t>(sign | 0x7Eu);
+    }
+    return static_cast<uint8_t>(sign | (static_cast<uint32_t>(exp) << 3) | m3);
+}
+
+// Global 512-bit binary basis dictionaries pinned in GPU VRAM (K=1,024 pairs = 128 KiB).
+// Each vector occupies 8 contiguous uint64_t words storing 512 signs in {-1, +1}.
 struct SharedBinaryDictionary {
-    const uint64_t* basis_u_bits;
-    const uint64_t* basis_v_bits;
+    const uint64_t* basis_u_bits; // [num_basis * 8]
+    const uint64_t* basis_v_bits; // [num_basis * 8]
     uint32_t num_basis;
 };
 
-// Fixed 512-byte (16 x 32 B bursts, 16-byte aligned) Shared-Basis micro-expert slab.
-// Coalesced single uint4 load per warp lane unpacks the entire tile into SMEM.
-struct VRAMX_ALIGN(16) SharedBasisTileSlab {
-    uint32_t magic;                             // VRAMX_SB1T_MAGIC (0x53423154u)
-    uint16_t rank;                              // Active low-rank terms (0..16)
-    uint16_t num_outliers;                      // Sparse FP16 residuals (0..32)
-    uint32_t u_bank_off;                        // Base offset into SharedBinaryDictionary::basis_u_bits
-    uint32_t v_bank_off;                        // Base offset into SharedBinaryDictionary::basis_v_bits
-    uint16_t u_idx[VRAMX_SB1T_MAX_RANK];        // Left binary basis indices
-    uint16_t v_idx[VRAMX_SB1T_MAX_RANK];        // Right binary basis indices
-    uint16_t lambda[VRAMX_SB1T_MAX_RANK];       // Spectral mixing weights (FP16)
-    uint16_t h_scale[VRAMX_SB1T_DIM];           // Output row channel scales (FP16)
-    uint16_t g_scale[VRAMX_SB1T_DIM];           // Input column channel scales (FP16)
-    uint16_t out_rc[VRAMX_SB1T_MAX_OUTLIERS];   // Packed (row << 6) | col
-    uint16_t out_val[VRAMX_SB1T_MAX_OUTLIERS];  // Sparse outlier weights (FP16)
-    uint32_t reserved[4];                       // Pad struct to exact 512 B (16 bursts)
+// True 512x512 Macro-Tile Slab (416 B payload quantized to 16 bursts = 512 B in Zone 2).
+// Represents 262,144 real executed weights -> 0.015625 bits/weight.
+struct VRAMX_ALIGN(16) SharedBasisMacroSlab {
+    uint32_t magic;                               // 0..3:   VRAMX_SB512_MAGIC (0x53423532u)
+    uint16_t rank;                                // 4..5:   Active low-rank terms (0..8)
+    uint16_t num_outliers;                        // 6..7:   Sparse FP16 residuals (0..48)
+    uint32_t reserved_hdr[2];                     // 8..15:  Reserved (zero)
+    uint16_t u_idx[VRAMX_SB512_MAX_RANK];         // 16..31: Left basis indices
+    uint16_t v_idx[VRAMX_SB512_MAX_RANK];         // 32..47: Right basis indices
+    uint16_t lambda_fp16[VRAMX_SB512_MAX_RANK];   // 48..63: Mixing scalars (FP16)
+    uint8_t h_scale_fp8[VRAMX_SB512_NUM_SCALES];  // 64..95: Row block-of-16 scales (FP8 E4M3)
+    uint8_t g_scale_fp8[VRAMX_SB512_NUM_SCALES];  // 96..127: Col block-of-16 scales (FP8 E4M3)
+    uint32_t out_rc[VRAMX_SB512_MAX_OUTLIERS];    // 128..319: Packed (row << 9) | col
+    uint16_t out_val_fp16[VRAMX_SB512_MAX_OUTLIERS]; // 320..415: Sparse residuals (FP16)
+    uint32_t pad[24];                             // 416..511: Zero pad to 16 bursts (512 B)
 };
 
-static_assert(sizeof(SharedBasisTileSlab) == 512, "SharedBasisTileSlab must be 512 bytes");
-static_assert(alignof(SharedBasisTileSlab) == 16, "SharedBasisTileSlab must be 16-byte aligned");
+static_assert(sizeof(SharedBasisMacroSlab) == 512, "SharedBasisMacroSlab must be 512 bytes");
+static_assert(alignof(SharedBasisMacroSlab) == 16, "SharedBasisMacroSlab must be 16-byte aligned");
 
-// Reference reconstruction of W^(l,e) = diag(h) * (sum_k lambda_k b_u b_v^T) * diag(g) + S_sparse
-// Intended only for small-sample verification (never call in VRAM decode path).
-VRAMX_HD void reconstruct_shared_basis_tile_64x64(
-        const SharedBasisTileSlab& slab,
+// Reference reconstruction of W^(l,e) in R^{512x512} for calibration/verification ONLY.
+// Never call inside VRAM decode kernels.
+VRAMX_HD void reconstruct_shared_basis_macro_512x512(
+        const SharedBasisMacroSlab& slab,
         const SharedBinaryDictionary& dict,
-        float* dst_64x64_row_major) {
-    for (uint32_t i = 0u; i < VRAMX_SB1T_DIM * VRAMX_SB1T_DIM; ++i) {
-        dst_64x64_row_major[i] = 0.0f;
+        float* dst_512x512_row_major) {
+    constexpr uint32_t N = VRAMX_SB512_DIM;
+    for (uint32_t i = 0u; i < N * N; ++i) {
+        dst_512x512_row_major[i] = 0.0f;
     }
-    if (slab.magic != VRAMX_SB1T_MAGIC || dict.num_basis == 0u) return;
+    if (slab.magic != VRAMX_SB512_MAGIC || dict.num_basis == 0u) return;
 
     uint32_t rank = slab.rank;
-    if (rank > VRAMX_SB1T_MAX_RANK) rank = VRAMX_SB1T_MAX_RANK;
+    if (rank > VRAMX_SB512_MAX_RANK) rank = VRAMX_SB512_MAX_RANK;
 
     for (uint32_t k = 0u; k < rank; ++k) {
-        uint32_t uid = (slab.u_bank_off + static_cast<uint32_t>(slab.u_idx[k])) % dict.num_basis;
-        uint32_t vid = (slab.v_bank_off + static_cast<uint32_t>(slab.v_idx[k])) % dict.num_basis;
-        uint64_t bu = dict.basis_u_bits[uid];
-        uint64_t bv = dict.basis_v_bits[vid];
-        float lam = fp16_to_f32(slab.lambda[k]);
-        for (uint32_t r = 0u; r < VRAMX_SB1T_DIM; ++r) {
-            float su = ((bu >> r) & 1ULL) ? 1.0f : -1.0f;
+        uint32_t uid = static_cast<uint32_t>(slab.u_idx[k]) % dict.num_basis;
+        uint32_t vid = static_cast<uint32_t>(slab.v_idx[k]) % dict.num_basis;
+        const uint64_t* bu = dict.basis_u_bits + static_cast<size_t>(uid) * VRAMX_SB512_BASIS_WORDS;
+        const uint64_t* bv = dict.basis_v_bits + static_cast<size_t>(vid) * VRAMX_SB512_BASIS_WORDS;
+        float lam = fp16_to_f32(slab.lambda_fp16[k]);
+        for (uint32_t r = 0u; r < N; ++r) {
+            float su = ((bu[r >> 6] >> (r & 63u)) & 1ULL) ? 1.0f : -1.0f;
             float lsu = lam * su;
-            for (uint32_t c = 0u; c < VRAMX_SB1T_DIM; ++c) {
-                float sv = ((bv >> c) & 1ULL) ? 1.0f : -1.0f;
-                dst_64x64_row_major[r * VRAMX_SB1T_DIM + c] += lsu * sv;
+            for (uint32_t c = 0u; c < N; ++c) {
+                float sv = ((bv[c >> 6] >> (c & 63u)) & 1ULL) ? 1.0f : -1.0f;
+                dst_512x512_row_major[static_cast<size_t>(r) * N + c] += lsu * sv;
             }
         }
     }
 
-    for (uint32_t r = 0u; r < VRAMX_SB1T_DIM; ++r) {
-        float h = fp16_to_f32(slab.h_scale[r]);
-        for (uint32_t c = 0u; c < VRAMX_SB1T_DIM; ++c) {
-            float g = fp16_to_f32(slab.g_scale[c]);
-            dst_64x64_row_major[r * VRAMX_SB1T_DIM + c] *= (h * g);
+    for (uint32_t r = 0u; r < N; ++r) {
+        float h = fp8_e4m3_to_f32(slab.h_scale_fp8[r >> 4]);
+        for (uint32_t c = 0u; c < N; ++c) {
+            float g = fp8_e4m3_to_f32(slab.g_scale_fp8[c >> 4]);
+            dst_512x512_row_major[static_cast<size_t>(r) * N + c] *= (h * g);
         }
     }
 
     uint32_t n_out = slab.num_outliers;
-    if (n_out > VRAMX_SB1T_MAX_OUTLIERS) n_out = VRAMX_SB1T_MAX_OUTLIERS;
+    if (n_out > VRAMX_SB512_MAX_OUTLIERS) n_out = VRAMX_SB512_MAX_OUTLIERS;
     for (uint32_t s = 0u; s < n_out; ++s) {
         uint32_t rc = slab.out_rc[s];
-        uint32_t r = (rc >> 6) & 63u;
-        uint32_t c = rc & 63u;
-        dst_64x64_row_major[r * VRAMX_SB1T_DIM + c] += fp16_to_f32(slab.out_val[s]);
+        uint32_t r = (rc >> 9) & 511u;
+        uint32_t c = rc & 511u;
+        dst_512x512_row_major[static_cast<size_t>(r) * N + c] += fp16_to_f32(slab.out_val_fp16[s]);
     }
 }
 
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
 
-// Warp-uniform allocator & Zone 2 writer for a 512-byte SharedBasisTileSlab.
-// Copies all 512 B cleanly across 32 lanes (16 B/lane) and returns a CODEC_LOWRANK_1BIT PTE.
-VRAMX_D VramxPTE store_shared_basis_tile_and_alloc(
+// Warp-uniform allocator & Zone 2 writer for a 512-byte SharedBasisMacroSlab.
+VRAMX_D VramxPTE store_shared_basis_macro_and_alloc(
         Zone2SlabAllocator& alloc,
-        const SharedBasisTileSlab& slab_src,
+        const SharedBasisMacroSlab& slab_src,
         bool is_dirty = false,
         uint32_t epoch = 0u,
         bool* alloc_failed = nullptr) {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t slab_idx = 0u;
     if (lane == 0u) {
-        slab_idx = alloc.alloc_slab(VRAMX_SB1T_BURSTS);
+        slab_idx = alloc.alloc_slab(VRAMX_SB512_BURSTS);
     }
     slab_idx = __shfl_sync(0xFFFFFFFFu, slab_idx, 0);
     if (slab_idx == VRAMX_ALLOC_FAIL) {
@@ -197,14 +285,15 @@ VRAMX_D VramxPTE store_shared_basis_tile_and_alloc(
 
     if (alloc_failed != nullptr) *alloc_failed = false;
     return VramxPTE::make_vram_compressed(
-        slab_idx, VRAMX_SB1T_BURSTS, CODEC_LOWRANK_1BIT, is_dirty, epoch);
+        slab_idx, VRAMX_SB512_BURSTS, CODEC_LOWRANK_1BIT, is_dirty, epoch);
 }
 
-// Warp-uniform fused on-chip SRAM GEMV/GEMM (single-token M=1 or speculative batch M<=MAX_M).
-// Never materializes dense W^(l,e) in global GDDR6 VRAM.
-// `smem_x` ([M * 64]) and `smem_y` ([M * 64]) must be non-aliasing Shared Memory buffers.
+// Warp-uniform fused on-chip SRAM GEMV/GEMM across all 262,144 weights of a 512x512 macro-tile.
+// Each of the 32 lanes processes one contiguous block of 16 elements ([lane*16 .. lane*16 + 15]),
+// matching the block-of-16 FP8 E4M3 scale layout and extracting 16 basis bits per lane cleanly.
+// `smem_x` ([M * 512]) and `smem_y` ([M * 512]) must be non-aliasing Shared Memory buffers.
 template <uint32_t MAX_M = 4u>
-VRAMX_D bool shared_basis_gemv_64x64_warp(
+VRAMX_D bool shared_basis_gemv_512x512_warp(
         WarpTlbEntry* my_tlb,
         const VramxPTE* pte_table,
         uint32_t vpage_id,
@@ -213,19 +302,23 @@ VRAMX_D bool shared_basis_gemv_64x64_warp(
         const float* smem_x,
         float* smem_y,
         uint32_t M,
-        SharedBasisTileSlab* smem_slab_scratch,
+        SharedBasisMacroSlab* smem_slab_scratch,
         bool accumulate = false) {
     uint32_t lane = threadIdx.x & 31u;
     if (M == 0u || M > MAX_M || dict.num_basis == 0u) return false;
 
+    uint32_t elem_base = lane * 16u;
     VramxPTE pte = warp_tlb_lookup(my_tlb, pte_table, vpage_id);
     uint32_t res = pte.residency();
 
     if (res == RES_ZERO_ELIDED) {
         if (!accumulate) {
             for (uint32_t m = 0u; m < M; ++m) {
-                smem_y[m * VRAMX_SB1T_DIM + lane] = 0.0f;
-                smem_y[m * VRAMX_SB1T_DIM + lane + 32u] = 0.0f;
+                uint32_t off = m * VRAMX_SB512_DIM + elem_base;
+                #pragma unroll
+                for (uint32_t p = 0u; p < 16u; ++p) {
+                    smem_y[off + p] = 0.0f;
+                }
             }
             __syncwarp(0xFFFFFFFFu);
         }
@@ -236,83 +329,90 @@ VRAMX_D bool shared_basis_gemv_64x64_warp(
         return false;
     }
 
-    // Coalesced 512 B fetch across all 32 lanes (16 B/lane) directly into SMEM
+    // Coalesced 512 B fetch across all 32 lanes (16 B/lane) into SMEM scratch
     const uint4* src_u4 = reinterpret_cast<const uint4*>(pte.zone2_ptr(zone2_base));
     uint4* dst_u4 = reinterpret_cast<uint4*>(smem_slab_scratch);
     dst_u4[lane] = src_u4[lane];
     __syncwarp(0xFFFFFFFFu);
 
-    if (smem_slab_scratch->magic != VRAMX_SB1T_MAGIC) {
+    if (smem_slab_scratch->magic != VRAMX_SB512_MAGIC) {
         return false;
     }
 
-    float g0 = fp16_to_f32(smem_slab_scratch->g_scale[lane]);
-    float g1 = fp16_to_f32(smem_slab_scratch->g_scale[lane + 32u]);
-    float h0 = fp16_to_f32(smem_slab_scratch->h_scale[lane]);
-    float h1 = fp16_to_f32(smem_slab_scratch->h_scale[lane + 32u]);
+    float g_s = fp8_e4m3_to_f32(smem_slab_scratch->g_scale_fp8[lane]);
+    float h_s = fp8_e4m3_to_f32(smem_slab_scratch->h_scale_fp8[lane]);
 
-    float gx0[MAX_M];
-    float gx1[MAX_M];
-    float acc0[MAX_M];
-    float acc1[MAX_M];
+    float gx[MAX_M][16];
+    float acc[MAX_M][16];
     for (uint32_t m = 0u; m < M; ++m) {
-        gx0[m] = g0 * smem_x[m * VRAMX_SB1T_DIM + lane];
-        gx1[m] = g1 * smem_x[m * VRAMX_SB1T_DIM + lane + 32u];
-        acc0[m] = 0.0f;
-        acc1[m] = 0.0f;
+        uint32_t off = m * VRAMX_SB512_DIM + elem_base;
+        #pragma unroll
+        for (uint32_t p = 0u; p < 16u; ++p) {
+            gx[m][p] = g_s * smem_x[off + p];
+            acc[m][p] = 0.0f;
+        }
     }
 
     uint32_t rank = smem_slab_scratch->rank;
-    if (rank > VRAMX_SB1T_MAX_RANK) rank = VRAMX_SB1T_MAX_RANK;
-    uint32_t u_bank = smem_slab_scratch->u_bank_off;
-    uint32_t v_bank = smem_slab_scratch->v_bank_off;
+    if (rank > VRAMX_SB512_MAX_RANK) rank = VRAMX_SB512_MAX_RANK;
+    uint32_t word_idx = lane >> 2;         // 0..7 (4 lanes x 16 bits = 64 bits)
+    uint32_t bit_base = (lane & 3u) << 4;  // 0, 16, 32, or 48
 
     for (uint32_t k = 0u; k < rank; ++k) {
-        uint32_t uid = (u_bank + static_cast<uint32_t>(smem_slab_scratch->u_idx[k])) % dict.num_basis;
-        uint32_t vid = (v_bank + static_cast<uint32_t>(smem_slab_scratch->v_idx[k])) % dict.num_basis;
-        float lam = fp16_to_f32(smem_slab_scratch->lambda[k]);
-        uint64_t bu = dict.basis_u_bits[uid];
-        uint64_t bv = dict.basis_v_bits[vid];
+        uint32_t uid = static_cast<uint32_t>(smem_slab_scratch->u_idx[k]) % dict.num_basis;
+        uint32_t vid = static_cast<uint32_t>(smem_slab_scratch->v_idx[k]) % dict.num_basis;
+        float lam = fp16_to_f32(smem_slab_scratch->lambda_fp16[k]);
 
-        float su0 = ((bu >> lane) & 1ULL) ? 1.0f : -1.0f;
-        float su1 = ((bu >> (lane + 32u)) & 1ULL) ? 1.0f : -1.0f;
-        float sv0 = ((bv >> lane) & 1ULL) ? 1.0f : -1.0f;
-        float sv1 = ((bv >> (lane + 32u)) & 1ULL) ? 1.0f : -1.0f;
+        uint64_t bu_w = dict.basis_u_bits[static_cast<size_t>(uid) * VRAMX_SB512_BASIS_WORDS + word_idx];
+        uint64_t bv_w = dict.basis_v_bits[static_cast<size_t>(vid) * VRAMX_SB512_BASIS_WORDS + word_idx];
+        uint32_t su_bits = static_cast<uint32_t>((bu_w >> bit_base) & 0xFFFFu);
+        uint32_t sv_bits = static_cast<uint32_t>((bv_w >> bit_base) & 0xFFFFu);
 
         for (uint32_t m = 0u; m < M; ++m) {
-            float dot = sv0 * gx0[m] + sv1 * gx1[m];
+            float dot = 0.0f;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                float sv = ((sv_bits >> p) & 1u) ? 1.0f : -1.0f;
+                dot += sv * gx[m][p];
+            }
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
             }
             float s = lam * dot;
-            acc0[m] += su0 * s;
-            acc1[m] += su1 * s;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                float su = ((su_bits >> p) & 1u) ? 1.0f : -1.0f;
+                acc[m][p] += su * s;
+            }
         }
     }
 
     for (uint32_t m = 0u; m < M; ++m) {
-        float y0 = h0 * acc0[m];
-        float y1 = h1 * acc1[m];
+        uint32_t off = m * VRAMX_SB512_DIM + elem_base;
         if (accumulate) {
-            smem_y[m * VRAMX_SB1T_DIM + lane] += y0;
-            smem_y[m * VRAMX_SB1T_DIM + lane + 32u] += y1;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                smem_y[off + p] += h_s * acc[m][p];
+            }
         } else {
-            smem_y[m * VRAMX_SB1T_DIM + lane] = y0;
-            smem_y[m * VRAMX_SB1T_DIM + lane + 32u] = y1;
+            #pragma unroll
+            for (uint32_t p = 0u; p < 16u; ++p) {
+                smem_y[off + p] = h_s * acc[m][p];
+            }
         }
     }
     __syncwarp(0xFFFFFFFFu);
 
     uint32_t n_out = smem_slab_scratch->num_outliers;
-    if (n_out > VRAMX_SB1T_MAX_OUTLIERS) n_out = VRAMX_SB1T_MAX_OUTLIERS;
-    if (lane < n_out) {
-        uint32_t rc = smem_slab_scratch->out_rc[lane];
-        uint32_t r = (rc >> 6) & 63u;
-        uint32_t c = rc & 63u;
-        float val = fp16_to_f32(smem_slab_scratch->out_val[lane]);
+    if (n_out > VRAMX_SB512_MAX_OUTLIERS) n_out = VRAMX_SB512_MAX_OUTLIERS;
+    for (uint32_t s = lane; s < n_out; s += 32u) {
+        uint32_t rc = smem_slab_scratch->out_rc[s];
+        uint32_t r = (rc >> 9) & 511u;
+        uint32_t c = rc & 511u;
+        float val = fp16_to_f32(smem_slab_scratch->out_val_fp16[s]);
         for (uint32_t m = 0u; m < M; ++m) {
-            atomicAdd(&smem_y[m * VRAMX_SB1T_DIM + r], val * smem_x[m * VRAMX_SB1T_DIM + c]);
+            atomicAdd(&smem_y[m * VRAMX_SB512_DIM + r], val * smem_x[m * VRAMX_SB512_DIM + c]);
         }
     }
     __syncwarp(0xFFFFFFFFu);

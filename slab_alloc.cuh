@@ -395,11 +395,8 @@ struct Zone2SlabAllocator {
         if (cls < 0) return VRAMX_ALLOC_FAIL;
 
         uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-        uint32_t lane = threadIdx.x & 31u;
-        uint32_t warp_id = threadIdx.x >> 5;
         uint32_t salt = tid * 2654435761u;
         uint32_t lock_base = static_cast<uint32_t>(cls) * VRAMX_BIND_LOCK_STRIPES;
-        uint32_t lock_idx = lock_base + ((blockIdx.x + warp_id) & (VRAMX_BIND_LOCK_STRIPES - 1u));
 
         for (int pass = 0; pass < 512; ++pass) {
             uint32_t p_salt = salt + static_cast<uint32_t>(pass) * 17u;
@@ -430,28 +427,20 @@ struct Zone2SlabAllocator {
                 }
             }
 
-            // Coalesce super-slab binding per warp+class with striped atomic gates so
-            // concurrent threads share freshly bound slabs without thundering-herd over-binding.
-            uint32_t active = __activemask();
-            uint32_t same_cls_mask = __match_any_sync(active, static_cast<uint32_t>(cls));
-            uint32_t warp_binder = static_cast<uint32_t>(__ffs(same_cls_mask) - 1);
-            bool did_bind = false;
+            // Lock-free striped atomic gate per thread without warp-convergent intrinsics so
+            // early returns inside the retry loop never cause ITS divergence issues.
+            uint32_t lock_idx = lock_base + ((tid + static_cast<uint32_t>(pass)) & (VRAMX_BIND_LOCK_STRIPES - 1u));
             uint32_t bound_res = VRAMX_ALLOC_FAIL;
-
-            if (lane == warp_binder) {
-                if (class_bind_lock == nullptr ||
-                    atomicCAS(&class_bind_lock[lock_idx], 0u, 1u) == 0u) {
-                    bound_res = bind_unbound_and_claim_first(cls, p_salt);
-                    did_bind = true;
-                    if (class_bind_lock != nullptr) {
-                        __threadfence();
-                        atomicExch(&class_bind_lock[lock_idx], 0u);
-                    }
+            if (class_bind_lock == nullptr ||
+                atomicCAS(&class_bind_lock[lock_idx], 0u, 1u) == 0u) {
+                bound_res = bind_unbound_and_claim_first(cls, p_salt);
+                if (class_bind_lock != nullptr) {
+                    __threadfence();
+                    atomicExch(&class_bind_lock[lock_idx], 0u);
                 }
             }
-            __syncwarp(active);
 
-            if (did_bind && bound_res != VRAMX_ALLOC_FAIL) {
+            if (bound_res != VRAMX_ALLOC_FAIL) {
                 return bound_res;
             }
             if (!has_unbound() && pass >= 4) {

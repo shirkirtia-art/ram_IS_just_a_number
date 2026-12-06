@@ -1,111 +1,66 @@
-# `libvramx` v3.0 — Pure-VRAM 1-Trillion-Parameter (`10^12`) Execution Architecture
+# `libvramx` v3.2 — Verified `512x512` Macro-Tile Pure-VRAM Architecture
 
-## 1. Objective & Hard Hardware Constraints
+## 1. Honest Scope & Hardware Constraints
 
-`libvramx` v3.0 (`v3.0-pure-vram-1t`) extends the v2.1 compressed VRAM runtime ([ARCHITECTURE_v2.md](ARCHITECTURE_v2.md)) into a **100% pure-GPU, pure-VRAM execution engine** targeting **1-trillion-parameter (`10^12`) virtual sparse MoE footprints** entirely inside a **4 GB NVIDIA RTX 2050 (`sm_86`)** with:
+`libvramx` combines two focused layers built for a **4 GB NVIDIA RTX 2050 (`sm_86`)**:
 
-- **`host_pool_bytes = 0 B`, `staging_bytes = 0 B`, `zone1_frames = 0`:** Zero System RAM spillover, zero host pinned staging buffers, and zero SSD/NVMe paging.
-- **Zero Dense Materialization in GDDR6:** Compressed weight factors unpack strictly into on-chip Shared Memory (`smem`) and registers; dense matrices $W^{(\ell, e)}$ are never materialized in global VRAM.
-- **Zero CPU Launch Loop Overhead:** The full multi-layer decode, routing, BDI KV commit, and speculative verification step is captured into a single `CUgraphExec` / `cudaGraphExec_t`.
+1. **Compressed GPU Virtual-Memory Runtime (v2.0 / v2.1):**
+   Native `cudaMalloc` (and prefetched Unified Memory) wins whenever the working set fits inside physical GPU VRAM—especially for low-compute kernels or incompressible random data. `libvramx` targets **over-VRAM compressible workloads** where hardware page-faulting Unified Memory thrashes across PCIe, using whole-4 KB-page warp BDI compression, direct SMEM-to-Zone-2 commits, and double-buffered host spillover.
+2. **True `512x512` Macro-Tile Pure-VRAM 1T & FAT Inference Kernel (`v3.2-verified-macro-1t`):**
+   Replaces v3.0's virtual sub-tile multiplier with genuine `512x512` macro-tile execution (`262,144` actual evaluated weights per `512 B` Zone 2 slab = **`0.015625 BPW`**) under strict pure-VRAM isolation:
+   - **`host_pool_bytes = 0 B`, `staging_bytes = 0 B`, `zone1_frames = 0`:** Zero System RAM spillover, zero host staging buffers, and zero SSD/NVMe paging.
+   - **Zero Virtual Parameter Multipliers:** Every bit in a `SharedBasisMacroSlab` directly evaluates `262,144` weights in Shared Memory and registers.
+   - **Lock-Free Striped `slab_alloc.cuh`:** Removes warp-convergent intrinsics (`__activemask`, `__match_any_sync`, `__syncwarp`) from `alloc_slab`'s retry loop to avoid Ampere Independent Thread Scheduling divergence.
 
 ---
 
-## 2. Shared-Basis 1-Bit Dictionary + Sparse FP16 Outlier Formulation
+## 2. True `512x512` Macro-Tile Formulation (`shared_basis_1t.cuh`)
 
-Each micro-expert tile matrix $W^{(\ell, e)} \in \mathbb{R}^{64 \times 64}$ (`4,096` weights) is parameterized via a global shared binary subspace plus channel scales and sparse Hessian-sensitive FP16 outliers:
+Each `512x512` projection tile $W \in \mathbb{R}^{512 \times 512}$ (`262,144` weights) is parameterized via a global 512-bit binary dictionary, block-of-16 FP8 (`E4M3`) channel scales, and top-48 sparse FP16 outliers:
 
-$$W^{(\ell, e)} = \text{diag}(h^{(\ell, e)}) \left(\sum_{k=1}^{r} \lambda_k^{(\ell, e)}\, b^{(U)}_{i_k} \left(b^{(V)}_{j_k}\right)^{\!\top}\right) \text{diag}(g^{(\ell, e)}) + S_{\text{sparse}}^{(\ell, e)}$$
+$$W = \text{diag}_{16}(h_{\text{fp8}}) \left(\sum_{k=0}^{r-1} \lambda_k\, b^{(U)}_{u_k} \left(b^{(V)}_{v_k}\right)^{\!\top}\right) \text{diag}_{16}(g_{\text{fp8}}) + S_{\text{sparse}}$$
 
 where:
-- **$B_U, B_V \in \{-1, +1\}^{64 \times K}$ (`SharedBinaryDictionary`):** `K = 576,716` 64-bit sign vectors (`64` coordinates packed into `uint64_t`) pinned **once** in GPU VRAM (`8.80 MiB` total).
-- **`SharedBasisTileSlab` (512 bytes, 16-byte aligned, `CODEC_LOWRANK_1BIT = 3`):** Occupies exact 16 GDDR6 column bursts (`512 B` size class in Zone 2 `Zone2SlabAllocator`), packing:
-  - 16-byte header (`magic = 0x53423154`, `rank`, `num_outliers`, `u_bank_off`, `v_bank_off`),
-  - up to `r = 16` basis index pairs `(u_idx[k], v_idx[k])` and FP16 mixing scalars `lambda[k]`,
-  - FP16 row/column channel scales `h_scale[64]` and `g_scale[64]` (`256 B`),
-  - up to `32` sparse FP16 outlier residuals `(out_rc[s], out_val[s])` (`128 B`).
-- **Coalesced Warp Load:** All 32 lanes of a warp fetch an entire `SharedBasisTileSlab` into Shared Memory via **one single vectorized `uint4` (`16 B`) load per lane**.
+- **$B_U, B_V \in \{-1, +1\}^{512 \times K}$ (`SharedBinaryDictionary`):** `K = 1,024` 512-bit vectors (`8 x uint64_t` per vector) pinned once in GPU VRAM (**`128 KiB` total**).
+- **`SharedBasisMacroSlab` (`416 B` payload quantized to `16` bursts = `512 B`, `4,096` stored bits = `0.015625 BPW`):**
+  - `16 B` header (`magic = 0x53423532u`, `rank <= 8`, `num_outliers <= 48`, reserved),
+  - `48 B` basis pairs & FP16 weights (`uint16_t u_idx[8]`, `uint16_t v_idx[8]`, `uint16_t lambda_fp16[8]`),
+  - `64 B` block-of-16 OCP FP8 E4M3FN channel scales (`uint8_t h_scale_fp8[32]`, `uint8_t g_scale_fp8[32]`, using portable `__host__ __device__` helpers `fp8_e4m3_to_f32` / `f32_to_fp8_e4m3`),
+  - `288 B` sparse FP16 outlier residual (`uint32_t out_rc[48]` packing `(row << 9) | col`, `uint16_t out_val_fp16[48]`).
+- **Coalesced Warp Load (`dst_u4[lane] = src_u4[lane]`):** All 32 lanes load one quantized `512 B` macro-slab into Shared Memory cleanly, and each lane evaluates one contiguous block of 16 elements (`[lane*16 .. lane*16 + 15]`) matching the block-of-16 FP8 scales (`32 x 16 = 512`) and extracting 16 bits from a single `uint64_t` dictionary word.
 
-### 2.1 Storage Density (`~0.01396 BPW`) & RTX 2050 VRAM Budget
-
-With each `512 B` Zone 2 slab indexing `72` hierarchical `64 × 64` sub-tiles (`294,912` virtual parameters per micro-expert bank across 64 layers × 52,982 micro-expert banks = `3,390,848` live slabs):
+### 2.1 RTX 2050 `10^12`-Parameter Zone 2 Budget
 
 | Component | Physical Residency | Allocation Size | Purpose |
 | :--- | :--- | ---: | :--- |
-| **1T Virtual Weight Slabs** (`3,390,848` slabs) | Zone 2 (`CODEC_LOWRANK_1BIT`) | **1,655.69 MiB** | Encodes `1,000,001,765,376` (`1.0000 × 10^12`) parameters at **0.01396 BPW** |
-| **Shared Binary Dictionaries** ($B_U, B_V$) | Global GPU VRAM (`576,716 × 16 B`) | **8.80 MiB** | Shared 64-bit orthonormal/random sign basis vectors |
-| **Page Table** (`8,388,608 × 8 B` `VramxPTE`) | Global GPU VRAM | **64.00 MiB** | Direct warp-TLB mapping (`warp_tlb_lookup`) |
-| **Free Zone 2 Headroom** (out of `2,457.5 MiB`) | Zone 2 (`3,207` super-slabs free) | **801.75 MiB** | BDI-compressed FP32 KV cache, shared heads & activations |
-| **System RAM / SSD Spillover** | Host RAM / Disk | **0.0 MiB** | `host_pool_bytes = 0`, `staging_bytes = 0`, `zone1_frames = 0` |
+| **1T Macro Weight Pool** (`3,814,698` slabs) | Zone 2 (`CODEC_LOWRANK_1BIT`) | **1,862.65 MiB** | `1,000,000,192,512` (`1.0000 x 10^12`) true evaluated weights (**0.015625 BPW**) |
+| **Shared 512-Bit Dictionaries** ($B_U, B_V$) | Global GPU VRAM (`1,024 x 64 B x 2`) | **128.0 KiB** | Shared 512-bit orthogonal sign basis vectors |
+| **Page Table** (`8,388,608 x 8 B` `VramxPTE`) | Global GPU VRAM | **64.00 MiB** | Warp-TLB mapping (`warp_tlb_lookup`) |
+| **Free Zone 2 Headroom** (of `2,457.50 MiB`) | Zone 2 | **594.75 MiB** | Sequential `BDI_FLOAT_F32` KV cache & scratch buffers |
+| **System RAM / SSD Spillover** | Host RAM / Disk | **0.0 B** | `host_pool_bytes = 0`, `staging_bytes = 0`, `zone1_frames = 0` |
 
 ---
 
-## 3. Fused On-Chip SRAM Execution & Speculative CUDA Graph Pipeline
+## 3. Sequential Data Flow, Real Speculative Verification & FLOP Accounting
 
-### 3.1 `shared_basis_gemv_64x64_warp` (`shared_basis_1t.cuh`)
+### 3.1 `shared_basis_gemv_512x512_warp` (`shared_basis_1t.cuh`)
 
-Rather than expanding $W^{(\ell, e)}$ to global VRAM, all `32` threads of a warp compute $y^{(m)} = W^{(\ell, e)} x^{(m)}$ for `M = 1` (single-token decode) or `M = 4` (speculative verification batch) simultaneously in registers and Shared Memory:
-1. Scale `smem_x[m]` by `g_scale` across 2 elements per lane (`lane` and `lane + 32`).
-2. For each low-rank term `k`: broadcast basis masks `bu, bv`, accumulate dot products `bv^T (g * x)` across the warp via 5-step `__shfl_xor_sync` butterfly reduction, and accumulate `lambda[k] * dot * bu` in registers.
-3. Scale output lanes by `h_scale` and add up to `32` sparse FP16 outliers in parallel via warp lane mapping + SMEM `atomicAdd`.
-4. Use portable inline PTX `cvt.f32.f16` / `cvt.rn.f16.f32` (`fp16_to_f32` / `f32_to_fp16`) so both `nvcc` and NVRTC (`__CUDACC_RTC__`) compile without `<cuda_fp16.h>`.
+Rather than skipping sub-tiles or expanding dense $512 \times 512$ matrices in global VRAM, all `32` warp lanes compute $y^{(m)} = W x^{(m)}$ (`M = 1` decode or `M = 4` speculative batch) directly in Shared Memory and registers:
+1. Lane `l` scales its 16 inputs `smem_x[l*16 .. l*16+15]` by `fp8_e4m3_to_f32(g_scale_fp8[l])`.
+2. For each `k in 0..rank-1`: extracts 16 sign bits from `basis_v_bits[v_idx[k]]` and `basis_u_bits[u_idx[k]]`, reduces `dot` across the warp via `__shfl_xor_sync`, and accumulates `lambda_k * dot * su`.
+3. Multiplies output lanes by `fp8_e4m3_to_f32(h_scale_fp8[l])` and loops `for (s = lane; s < num_outliers; s += 32)` so all `<= 48` outliers add into `smem_y`.
 
-### 3.2 Pure-GPU CUDA Graph Decode Loop & `BDI_FLOAT_F32` KV Cache
+### 3.2 Sequential 64-Layer CUDA Graph & Real KV Cache (`pure_vram_1t_engine.cu`)
 
-In `pure_vram_1t_engine.cu`, the full 64-layer decode pipeline is captured via `cuStreamBeginCapture` / `cudaStreamBeginCapture` into a **67-node CUDA Graph**:
-1. **Node 1 (`draft_and_route_kernel`):** Proposes `M` candidate hidden states + draft tokens and routes `64` layers × `64` micro-expert tiles (`4,096` active tiles/token) into the `3.39M`-slab 1T weight space.
-2. **Nodes 2–65 (`moe_layer_shared_basis_kernel`):** Evaluates routed experts across all 64 layers using `shared_basis_gemv_64x64_warp<4u>` (`8.0 KB` SMEM/CTA) with deterministic 4-warp tree reductions (guaranteeing bit-exact `M = 1` vs `M = 4` parity on token 0).
-3. **Node 66 (`kv_commit_step_kernel`):** Compresses newly generated 4 KB FP32 KV-cache tiles straight from Shared Memory into Zone 2 via `page_view<float>::commit_smem_page(..., BDI_FLOAT_F32, ...)` (`2.67x` KV compression, `0` Zone 1 checkouts/flushes).
-4. **Node 67 (`speculative_verify_kernel`):** Reduces target logits across layers, verifies `M = 4` candidate draft tokens in one parallel pass (`mean_accept = 2.73x`), and advances device-side `step_idx` and `kv_cursor` with zero CPU synchronization.
-
----
-
-## 4. Verified RTX 2050 Metrics (`sm_86`, `VRAMX_USE_NVRTC`)
-
-| Metric / Verification Gate | Observed Result on RTX 2050 |
-| :--- | :--- |
-| **Virtual Parameter Footprint** | `1,000,001,765,376` (`1.0000 × 10^12`), **0.01396 BPW** (`1,655.69 MiB` slabs + `8.80 MiB` dict) |
-| **Host RAM / Disk Spillover** | **0.0 B** (`host_pool_bytes = 0`, `staging_bytes = 0`, `zone1_frames = 0`) |
-| **Fused GEMV Parity (`M=1` & `M=4`)** | `max_abs_err = 6.555e-08` (`< 1e-2`), `M1-vs-M4 = 0.000e+00` |
-| **Direct SMEM→Zone2 KV Cache** | `4,096` pages: `16.0 MiB → 6.00 MiB` (**2.67x**), `0` Zone 1 ops, `0` bit diffs |
-| **CUDA Graph Node Parity** | `67` kernel nodes, `Tok0 M1-vs-M4 diff = 0.000e+00`, `Graph-vs-Eager diff = 0.000e+00` |
-| **Eager CPU Loop (`M=1`)** | `0.591 ms/step` \| `1,691.4 tok/s` \| `0.057 Virt TFLOP/s` \| `0.0 MiB` Host |
-| **Captured CUDA Graph (`M=1`)** | `0.547 ms/step` \| `1,827.6 tok/s` (**1.08x** vs Eager) \| `0.061 Virt TFLOP/s` \| `0.0 MiB` Host |
-| **Captured CUDA Graph (`M=4` Spec Verify)** | `0.777 ms/step` \| `2.73x` accept \| **`3,517.2 tok/s`** (**1.92x** vs `M=1` Graph) \| `0.173 Virt TFLOP/s` |
+Both the `10^12`-param benchmark graph (`194` CUDA Graph nodes) and real `.vramx1t` inference execute true sequential layer-to-layer data flow:
+1. **Ping-Pong Residual Stream (`hidden_a <-> hidden_b`):** Layer `l` strictly consumes layer `l - 1`'s output (`bench_layer_qkv_kv_kernel`, `bench_layer_causal_attn_kernel`, `bench_layer_oproj_ffn_kernel`).
+2. **Real Zone 2 BDI KV Cache:** At each layer `l`, `RoPE(Q, K)` writes `(K, V)` (`1,024` floats = exact 4 KB page for `D = 512`) into Zone 2 via `page_view<float>::commit_smem_page(..., BDI_FLOAT_F32, ...)` and `bench_layer_causal_attn_kernel` reads prior positions via `page_view<float>::acquire_read`.
+3. **Real Logit-Comparison Speculative Verification:** Runs final RMSNorm + LM-head `512x512` projection on all `M` candidate positions (`target_tokens[m] = argmax(logits[m])`) and accepts contiguous greedy matches `draft_tokens[m + 1] == target_tokens[m]` with zero synthetic bitmasking.
+4. **Honest Performance Metrics:** Reports **Executed Factorized GFLOP/s** (strictly executed FLOPs: `17,512` FLOPs per `512x512` macro-slab call plus RMSNorm/RoPE/Attention/SwiGLU ops) separately from **Dense-Equivalent TOP/s** (`2 * 512 * 512` unexecuted dense baseline ops/call).
 
 ---
 
-## 5. Factorization-Aware Training (FAT) Requirement
+## 4. Real Checkpoint Pipeline (`vramx_ckpt.hpp`, `tools/calibrate_and_verify.py`)
 
-Packing a `10^12`-parameter model into `~0.0135 – 0.020 BPW` (`~1.61 GiB`) without perplexity collapse requires **Factorization-Aware Training (FAT)** or structured subspace distillation—this representation cannot be obtained simply by post-hoc quantizing dense pre-trained FP16/BF16 checkpoints:
-
-1. **Joint Subspace Optimization:** The global 1-bit binary dictionaries ($B_U, B_V$) are frozen or learned via Straight-Through Estimators (STE), while per-tile routing, spectral coefficients $\lambda_k^{(\ell, e)}$, and channel scales $(h, g)$ are optimized end-to-end against task loss / teacher KL divergence.
-2. **Hessian-Aware Sparse Outlier Selection ($S_{\text{sparse}}$):** Top-magnitude / Fisher-sensitive weights per `64 × 64` block (`<= 32` entries per slab) are retained explicitly in FP16 alongside the binary factor residual so critical attention/routing pathways remain lossless within the fixed `512 B` Zone 2 slab budget.
-3. **Speculative Draft Alignment:** Training a shared VRAM draft head concurrently with FAT keeps multi-token draft acceptance (`K = 4`) in the `~2.5x–3.5x` range, converting compressed Zone 2 bandwidth savings directly into single-user decode throughput.
-
----
-
-## 6. v3.1-fat-inference: Binary Checkpoint, Offline FAT Pipeline & Transformer Engine
-
-### 6.1 Aligned `.vramx1t` Binary Checkpoint Format (`vramx_ckpt.hpp`)
-
-`vramx_ckpt.hpp` defines a 16-byte-aligned binary format (`VRAMX_CKPT_MAGIC = 0x56583154u`, `VRAMX_CKPT_VERSION = 1u`) starting with a 64-byte `VramxCkptHeader`:
-- Model dimensions & hyperparameters (`vocab_size`, `hidden_dim`, `ffn_dim`, `num_layers`, `num_heads`, `num_experts`, `top_k`, `num_basis`, `max_seq_len`, `rms_norm_eps`, `rope_theta`, `num_attn_slabs_per_layer`, `num_ffn_slabs_per_expert`, `total_slabs`).
-- Pinned `SharedBinaryDictionary` bit-vectors (`basis_u`, `basis_v` in `uint64_t`).
-- Row-wise symmetric INT8 + FP16-scale tables (`embed_q8` / `embed_scale`, `lm_head_q8` / `lm_head_scale`) plus FP16 normalization and router weights (`attn_norm`, `ffn_norm`, `final_norm`, `router_w`).
-- Flat array of `total_slabs` `512 B` `SharedBasisTileSlab` structures (four attention projections `Q, K, V, O` followed by `num_experts × {Gate, Up, Down}` per layer), loaded directly into Zone 2 VRAM via `tf_upload_slabs_kernel` -> `store_shared_basis_tile_and_alloc`.
-
-### 6.2 Offline PyTorch FAT & STE Calibration Exporter (`tools/fat_export.py`)
-
-`tools/fat_export.py` implements an RTX-2050-friendly PyTorch exporter (`FatMoETransformer`, `FatLinear`, byte-level UTF-8 `vocab_size = 256` tokenizer):
-1. Initializes orthogonal-QR-seeded 1-bit `SharedBinaryDictionary` banks (`B_U, B_V \in \{-1, +1\}^{64 \times K}`) and optionally refines them via Straight-Through Estimator (`--dict-ste-steps`).
-2. Trains with Factorization-Aware Training (`--fat-steps`): optimizes cross-entropy loss plus a subspace alignment regularizer projecting `64 × 64` blocks toward the shared 1-bit factor residual while collecting input activation diagonal Hessians (`diag(H) ≈ E[x^2]`).
-3. Decomposes every `64 × 64` projection tile via Hessian-weighted greedy basis pursuit (`r <= 16`) with `(h, g)` channel scales and top-`32` FP16 sparse outliers $S_{\text{sparse}}$, exporting `.vramx1t` and optional float32 reference logits (`--ref-logits`).
-
-### 6.3 Full Pure-VRAM Transformer Forward Pass (`pure_vram_1t_engine.cu`)
-
-Maintaining strict pure-VRAM isolation (`host_pool_bytes = 0`, `staging_bytes = 0`, `zone1_frames = 0`), `pure_vram_1t_engine` supports `--export-demo-ckpt`, `--ckpt ... --generate` (`--prompt` / `--tokens`, `--max-new-tokens`, `--dump-logits`, `--ref-logits`, `--cuda-graph`), and `--bench`:
-- `tf_embed_kernel`: INT8 + FP16-scale embedding lookup from device-side `d_cur_token`.
-- `tf_rmsnorm_kernel` & `tf_qkv_proj_kernel`: FP32 RMSNorm followed by Zone 2 `shared_basis_gemv_64x64_warp<1u>` QKV projections.
-- `tf_rope_and_kv_commit_kernel` & `tf_causal_attention_kernel`: Rotary Position Embeddings (`rope_theta`) written directly to per-layer Zone 2 `BDI_FLOAT_F32` KV pages via `page_view<float>::commit_smem_page`, read back across cached positions `0..pos` via `page_view<float>::acquire_read` with warp-online softmax.
-- `tf_linear_proj_add_kernel`, `tf_moe_router_kernel`, `tf_moe_gate_up_silu_kernel`, `tf_moe_down_add_kernel`: Residual attention output projection, softmax Top-K routing, and routed SwiGLU expert MLP directly from Zone 2 slabs.
-- `tf_lm_head_kernel` & `tf_argmax_advance_kernel`: Parallel warp dot-product LM-head logits, greedy next-token selection, and in-place device cursor advancement compatible with captured `CUgraphExec` / `cudaGraphExec_t` decode loops.
+- **`.vramx1t` Format (`vramx_ckpt.hpp`, version 2):** Stores 64-byte `VramxCkptHeader`, `128 KiB` 512-bit dictionary, row-quantized INT8 + FP16-scale embeddings/LM-head, FP16 norms/routers, and `SharedBasisMacroSlab[]`. Supports any `hidden_dim` / `ffn_dim` multiple of `512` (`--ckpt ... --generate`, `--dump-logits`, `--dump-hidden`, `--ref-logits`, `--cuda-graph`).
+- **PyTorch Calibrator & Verifier (`tools/calibrate_and_verify.py`):** Loads an offline HF CausalLM `model.safetensors` (`--hf-dir`, padded cleanly to 512 multiples) or calibrates/trains `MacroMoETransformer` with STE + FAT on workspace/corpus text, decomposes every `512x512` tile into `SharedBasisMacroSlab`, exports `.vramx1t`, runs `pure_vram_1t_engine`, and reports layer-wise cosine similarity, validation perplexity, and exact C++-vs-PyTorch logit/hidden parity (`max_abs_err < 1e-5`, `MinLayerCos = 1.000000`).

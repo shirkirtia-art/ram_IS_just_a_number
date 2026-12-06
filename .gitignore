@@ -8,6 +8,11 @@ test_phase1
 test_phase2
 test_phase3
 bench_suite
+pure_vram_1t_engine
+
+# Python cache
+__pycache__/
+*.pyc
 
 # CUDA compilation & profiling artifacts
 *.cubin

@@ -1,13 +1,16 @@
 #ifndef VRAMX_DEVICE_ONLY
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
+#include "shared_basis_1t.cuh"
 #endif
 
 #include "slab_alloc.cuh"
@@ -1081,6 +1084,78 @@ int main(int argc, char** argv) {
         destroy_allocator(rt, alloc, false);
         assert(h_fail == 0u);
         std::printf("[PASS] Test 5: 9,830 super-slab (~2.4 GiB) Zone 2 geometry & 27-bit offset bounds verified\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 6: Host FP16 & FP8 (E4M3) Conversion Round-Trip & Boundary Verification
+    // ------------------------------------------------------------------------
+    {
+        // 6A. Exhaustive round-trip over all 65,536 IEEE-754 FP16 bit patterns
+        for (uint32_t raw = 0u; raw <= 0xFFFFu; ++raw) {
+            uint16_t h = static_cast<uint16_t>(raw);
+            float f = vramx::fp16_to_f32(h);
+            uint16_t rt_h = vramx::f32_to_fp16(f);
+            if ((h & 0x7FFFu) > 0x7C00u) {
+                assert(std::isnan(f));
+                assert((rt_h & 0x7FFFu) > 0x7C00u && (rt_h & 0x8000u) == (h & 0x8000u));
+            } else {
+                assert(rt_h == h);
+            }
+        }
+        // Explicit FP16 +-0, subnormal, normal, rounding tie-to-even, +-inf, NaN boundaries
+        assert(vramx::f32_to_fp16(0.0f) == 0x0000u && !std::signbit(vramx::fp16_to_f32(0x0000u)));
+        assert(vramx::f32_to_fp16(-0.0f) == 0x8000u && std::signbit(vramx::fp16_to_f32(0x8000u)));
+        assert(vramx::f32_to_fp16(std::numeric_limits<float>::infinity()) == 0x7C00u);
+        assert(vramx::f32_to_fp16(-std::numeric_limits<float>::infinity()) == 0xFC00u);
+        assert(std::isinf(vramx::fp16_to_f32(0x7C00u)) && !std::signbit(vramx::fp16_to_f32(0x7C00u)));
+        assert(std::isinf(vramx::fp16_to_f32(0xFC00u)) && std::signbit(vramx::fp16_to_f32(0xFC00u)));
+        assert(vramx::f32_to_fp16(65504.0f) == 0x7BFFu);
+        assert(vramx::f32_to_fp16(65520.0f) == 0x7C00u); // overflow at half-ULP -> +inf
+        assert(vramx::f32_to_fp16(-65520.0f) == 0xFC00u);
+        assert(vramx::f32_to_fp16(std::ldexp(1.0f, -24)) == 0x0001u);  // min positive subnormal
+        assert(vramx::f32_to_fp16(-std::ldexp(1.0f, -24)) == 0x8001u); // min negative subnormal
+        assert(vramx::f32_to_fp16(std::ldexp(1.0f, -25)) == 0x0000u);  // tie to even (0)
+        assert(vramx::f32_to_fp16(std::ldexp(1.5f, -25)) == 0x0001u);  // > half-way -> 0x0001
+        assert(vramx::f32_to_fp16(std::ldexp(1.0f, -14) - std::ldexp(1.0f, -25)) == 0x0400u); // subnormal->normal carry
+        assert(vramx::f32_to_fp16(1.0f + std::ldexp(1.0f, -11)) == 0x3C00u); // tie-to-even -> 1.0
+        assert(vramx::f32_to_fp16(1.0f + std::ldexp(1.0f, -10) + std::ldexp(1.0f, -11)) == 0x3C02u); // tie-to-even -> 1 + 2^-9
+        assert(std::isnan(vramx::fp16_to_f32(vramx::f32_to_fp16(std::numeric_limits<float>::quiet_NaN()))));
+
+        // 6B. Exhaustive round-trip over all 256 OCP FP8 E4M3FN bit patterns
+        for (uint32_t raw = 0u; raw <= 0xFFu; ++raw) {
+            uint8_t b = static_cast<uint8_t>(raw);
+            float f = vramx::fp8_e4m3_to_f32(b);
+            uint8_t rt_b = vramx::f32_to_fp8_e4m3(f);
+            if ((b & 0x7Fu) == 0x7Fu) {
+                assert(std::isnan(f));
+                assert((rt_b & 0x7Fu) == 0x7Fu);
+            } else {
+                assert(rt_b == b);
+            }
+        }
+        // Explicit FP8 E4M3 +-0, subnormals, normals, rounding boundaries, saturation (+-inf/overflow), NaN
+        assert(vramx::f32_to_fp8_e4m3(0.0f) == 0x00u && !std::signbit(vramx::fp8_e4m3_to_f32(0x00u)));
+        assert(vramx::f32_to_fp8_e4m3(-0.0f) == 0x80u && std::signbit(vramx::fp8_e4m3_to_f32(0x80u)));
+        assert(vramx::f32_to_fp8_e4m3(1.0f) == 0x38u && vramx::fp8_e4m3_to_f32(0x38u) == 1.0f);
+        assert(vramx::f32_to_fp8_e4m3(-1.0f) == 0xB8u && vramx::fp8_e4m3_to_f32(0xB8u) == -1.0f);
+        assert(vramx::f32_to_fp8_e4m3(448.0f) == 0x7Eu && vramx::fp8_e4m3_to_f32(0x7Eu) == 448.0f);
+        assert(vramx::f32_to_fp8_e4m3(-448.0f) == 0xFEu && vramx::fp8_e4m3_to_f32(0xFEu) == -448.0f);
+        assert(vramx::f32_to_fp8_e4m3(std::ldexp(1.0f, -9)) == 0x01u);  // min +subnormal
+        assert(vramx::f32_to_fp8_e4m3(-std::ldexp(1.0f, -9)) == 0x81u); // min -subnormal
+        assert(vramx::f32_to_fp8_e4m3(std::ldexp(1.0f, -10)) == 0x00u); // tie-to-even -> 0
+        assert(vramx::f32_to_fp8_e4m3(std::ldexp(1.5f, -10)) == 0x01u); // > half-way -> 0x01
+        assert(vramx::f32_to_fp8_e4m3(std::ldexp(1.0f, -6)) == 0x08u);  // min normal
+        assert(vramx::f32_to_fp8_e4m3(std::ldexp(1.0f, -6) - std::ldexp(1.0f, -10)) == 0x08u); // subnormal->normal carry
+        assert(vramx::f32_to_fp8_e4m3(1.0625f) == 0x38u); // tie-to-even (1.0)
+        assert(vramx::f32_to_fp8_e4m3(1.1875f) == 0x3Au); // tie-to-even (1.25)
+        assert(vramx::f32_to_fp8_e4m3(432.0f) == 0x7Eu);  // 1.6875 * 256 -> rounds up to 448.0
+        assert(vramx::f32_to_fp8_e4m3(512.0f) == 0x7Eu);  // overflow satfinite -> +448.0
+        assert(vramx::f32_to_fp8_e4m3(-512.0f) == 0xFEu);
+        assert(vramx::f32_to_fp8_e4m3(std::numeric_limits<float>::infinity()) == 0x7Eu);
+        assert(vramx::f32_to_fp8_e4m3(-std::numeric_limits<float>::infinity()) == 0xFEu);
+        assert(std::isnan(vramx::fp8_e4m3_to_f32(vramx::f32_to_fp8_e4m3(std::numeric_limits<float>::quiet_NaN()))));
+
+        std::printf("[PASS] Test 6: Exhaustive FP16 (65,536) & FP8 E4M3 (256) round-trip, subnormal, tie-even & inf/NaN checks\n");
     }
 
     rt.shutdown();

@@ -12,9 +12,9 @@
 namespace vramx {
 
 constexpr uint32_t VRAMX_CKPT_MAGIC = 0x56583154u; // "VX1T"
-constexpr uint32_t VRAMX_CKPT_VERSION = 1u;
+constexpr uint32_t VRAMX_CKPT_VERSION = 2u;        // v3.2: 512x512 SharedBasisMacroSlab format
 
-// 64-byte aligned binary header for .vramx1t transformer checkpoints
+// 64-byte aligned binary header for .vramx1t macro-tile transformer checkpoints
 struct alignas(16) VramxCkptHeader {
     uint32_t magic;
     uint32_t version;
@@ -38,6 +38,7 @@ static_assert(sizeof(VramxCkptHeader) == 64, "VramxCkptHeader must be 64 bytes")
 
 struct VramxCkptData {
     VramxCkptHeader hdr{};
+    // Global 512-bit binary basis dictionaries ([num_basis * 8] uint64_t words each)
     std::vector<uint64_t> basis_u;
     std::vector<uint64_t> basis_v;
     std::vector<int8_t> embed_q8;
@@ -48,10 +49,10 @@ struct VramxCkptData {
     std::vector<uint16_t> ffn_norm;
     std::vector<uint16_t> final_norm;
     std::vector<uint16_t> router_w;
-    std::vector<SharedBasisTileSlab> slabs;
+    std::vector<SharedBasisMacroSlab> slabs;
 
-    uint32_t row_tiles() const { return hdr.hidden_dim / VRAMX_SB1T_DIM; }
-    uint32_t ffn_tiles() const { return hdr.ffn_dim / VRAMX_SB1T_DIM; }
+    uint32_t row_tiles() const { return hdr.hidden_dim / VRAMX_SB512_DIM; }
+    uint32_t ffn_tiles() const { return hdr.ffn_dim / VRAMX_SB512_DIM; }
     uint32_t slabs_per_layer() const {
         return hdr.num_attn_slabs_per_layer + hdr.num_experts * hdr.num_ffn_slabs_per_expert;
     }
@@ -105,15 +106,15 @@ inline bool read_padded(std::ifstream& ifs, void* ptr, size_t bytes) {
 
 inline bool validate_ckpt_header(const VramxCkptHeader& h) {
     if (h.magic != VRAMX_CKPT_MAGIC || h.version != VRAMX_CKPT_VERSION) return false;
-    if (h.vocab_size == 0u || h.hidden_dim == 0u || (h.hidden_dim % VRAMX_SB1T_DIM) != 0u) return false;
-    if (h.ffn_dim == 0u || (h.ffn_dim % VRAMX_SB1T_DIM) != 0u) return false;
+    if (h.vocab_size == 0u || h.hidden_dim == 0u || (h.hidden_dim % VRAMX_SB512_DIM) != 0u) return false;
+    if (h.ffn_dim == 0u || (h.ffn_dim % VRAMX_SB512_DIM) != 0u) return false;
     if (h.num_layers == 0u || h.num_heads == 0u || (h.hidden_dim % h.num_heads) != 0u) return false;
     uint32_t head_dim = h.hidden_dim / h.num_heads;
-    if ((head_dim & 1u) != 0u) return false;
+    if ((head_dim & 1u) != 0u || head_dim > 256u) return false;
     if (h.num_experts == 0u || h.top_k == 0u || h.top_k > h.num_experts) return false;
     if (h.num_basis == 0u || h.max_seq_len == 0u) return false;
-    uint32_t rt = h.hidden_dim / VRAMX_SB1T_DIM;
-    uint32_t ft = h.ffn_dim / VRAMX_SB1T_DIM;
+    uint32_t rt = h.hidden_dim / VRAMX_SB512_DIM;
+    uint32_t ft = h.ffn_dim / VRAMX_SB512_DIM;
     uint32_t expected_attn = 4u * rt * rt;
     uint32_t expected_ffn = 3u * ft * rt;
     uint32_t expected_total = h.num_layers * (expected_attn + h.num_experts * expected_ffn);
@@ -126,7 +127,8 @@ inline bool validate_ckpt_header(const VramxCkptHeader& h) {
 inline bool save_vramx_ckpt(const std::string& path, const VramxCkptData& ckpt) {
     if (!validate_ckpt_header(ckpt.hdr)) return false;
     const VramxCkptHeader& h = ckpt.hdr;
-    if (ckpt.basis_u.size() != h.num_basis || ckpt.basis_v.size() != h.num_basis) return false;
+    const size_t dict_words = static_cast<size_t>(h.num_basis) * VRAMX_SB512_BASIS_WORDS;
+    if (ckpt.basis_u.size() != dict_words || ckpt.basis_v.size() != dict_words) return false;
     if (ckpt.embed_q8.size() != static_cast<size_t>(h.vocab_size) * h.hidden_dim) return false;
     if (ckpt.embed_scale.size() != h.vocab_size) return false;
     if (ckpt.lm_head_q8.size() != static_cast<size_t>(h.vocab_size) * h.hidden_dim) return false;
@@ -151,7 +153,7 @@ inline bool save_vramx_ckpt(const std::string& path, const VramxCkptData& ckpt) 
     if (!detail::write_padded(ofs, ckpt.ffn_norm.data(), ckpt.ffn_norm.size() * sizeof(uint16_t))) return false;
     if (!detail::write_padded(ofs, ckpt.final_norm.data(), ckpt.final_norm.size() * sizeof(uint16_t))) return false;
     if (!detail::write_padded(ofs, ckpt.router_w.data(), ckpt.router_w.size() * sizeof(uint16_t))) return false;
-    if (!detail::write_padded(ofs, ckpt.slabs.data(), ckpt.slabs.size() * sizeof(SharedBasisTileSlab))) return false;
+    if (!detail::write_padded(ofs, ckpt.slabs.data(), ckpt.slabs.size() * sizeof(SharedBasisMacroSlab))) return false;
     return ofs.good();
 }
 
@@ -163,9 +165,10 @@ inline bool load_vramx_ckpt(const std::string& path, VramxCkptData& out) {
     if (!detail::read_padded(ifs, &h, sizeof(h))) return false;
     if (!validate_ckpt_header(h)) return false;
 
+    const size_t dict_words = static_cast<size_t>(h.num_basis) * VRAMX_SB512_BASIS_WORDS;
     out.hdr = h;
-    out.basis_u.resize(h.num_basis);
-    out.basis_v.resize(h.num_basis);
+    out.basis_u.resize(dict_words);
+    out.basis_v.resize(dict_words);
     out.embed_q8.resize(static_cast<size_t>(h.vocab_size) * h.hidden_dim);
     out.embed_scale.resize(h.vocab_size);
     out.lm_head_q8.resize(static_cast<size_t>(h.vocab_size) * h.hidden_dim);
@@ -186,7 +189,7 @@ inline bool load_vramx_ckpt(const std::string& path, VramxCkptData& out) {
     if (!detail::read_padded(ifs, out.ffn_norm.data(), out.ffn_norm.size() * sizeof(uint16_t))) return false;
     if (!detail::read_padded(ifs, out.final_norm.data(), out.final_norm.size() * sizeof(uint16_t))) return false;
     if (!detail::read_padded(ifs, out.router_w.data(), out.router_w.size() * sizeof(uint16_t))) return false;
-    if (!detail::read_padded(ifs, out.slabs.data(), out.slabs.size() * sizeof(SharedBasisTileSlab))) return false;
+    if (!detail::read_padded(ifs, out.slabs.data(), out.slabs.size() * sizeof(SharedBasisMacroSlab))) return false;
     return true;
 }
 
