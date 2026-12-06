@@ -16,6 +16,7 @@ HEADERS := \
 	$(SRC_DIR)/page_view.cuh \
 	$(SRC_DIR)/shared_basis_1t.cuh \
 	$(SRC_DIR)/runtime_kernels.cuh \
+	$(SRC_DIR)/vramx_ckpt.hpp \
 	$(SRC_DIR)/runtime.hpp
 
 TARGETS := \

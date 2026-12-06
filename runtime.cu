@@ -297,16 +297,21 @@ struct Runtime::Impl {
         if (d_ptr == nullptr || bytes == 0u) return;
 #ifdef VRAMX_USE_NVRTC
         VRAMX_CHECK_DRV(cuMemsetD8(reinterpret_cast<CUdeviceptr>(d_ptr), 0, bytes));
+        VRAMX_CHECK_DRV(cuStreamSynchronize(nullptr));
 #else
         VRAMX_CHECK_RT(cudaMemset(d_ptr, 0, bytes));
+        VRAMX_CHECK_RT(cudaStreamSynchronize(nullptr));
 #endif
     }
 
     void h2d_sync(void* d_dst, const void* h_src, size_t bytes) {
 #ifdef VRAMX_USE_NVRTC
         VRAMX_CHECK_DRV(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(d_dst), h_src, bytes));
+        // Ensure stream-0 pageable DMA staging finishes before CU_STREAM_NON_BLOCKING kernels read it
+        VRAMX_CHECK_DRV(cuStreamSynchronize(nullptr));
 #else
         VRAMX_CHECK_RT(cudaMemcpy(d_dst, h_src, bytes, cudaMemcpyHostToDevice));
+        VRAMX_CHECK_RT(cudaStreamSynchronize(nullptr));
 #endif
     }
 

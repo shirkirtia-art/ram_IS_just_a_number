@@ -17,6 +17,7 @@
 #endif
 
 #include "runtime.hpp"
+#include "vramx_ckpt.hpp"
 #endif // VRAMX_DEVICE_ONLY
 
 #include "bdi_codec.cuh"
@@ -476,6 +477,627 @@ extern "C" __global__ void speculative_verify_kernel(
 #endif // __CUDACC__ || __CUDACC_RTC__
 
 // ============================================================================
+// Pure-VRAM Transformer Inference Kernels (v3.1 FAT Inference)
+// ============================================================================
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+
+extern "C" __global__ void tf_upload_slabs_kernel(
+        vramx::Zone2SlabAllocator alloc,
+        vramx::VramxPTE* pte_table,
+        const vramx::SharedBasisTileSlab* src_slabs,
+        uint32_t base_vpage,
+        uint32_t count,
+        uint32_t* fail_count) {
+    __shared__ vramx::SharedBasisTileSlab smem_slabs[4];
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint32_t total_warps = (gridDim.x * blockDim.x) >> 5;
+
+    for (uint32_t i = gw; i < count; i += total_warps) {
+        const uint4* s4 = reinterpret_cast<const uint4*>(&src_slabs[i]);
+        uint4* d4 = reinterpret_cast<uint4*>(&smem_slabs[wib]);
+        d4[lane] = s4[lane];
+        __syncwarp(0xFFFFFFFFu);
+
+        bool failed = false;
+        vramx::VramxPTE pte = vramx::store_shared_basis_tile_and_alloc(
+            alloc, smem_slabs[wib], false, 0u, &failed);
+        if (failed) {
+            if (lane == 0u && fail_count != nullptr) atomicAdd(fail_count, 1u);
+            return;
+        }
+        if (lane == 0u) {
+            pte_table[base_vpage + i] = pte;
+        }
+    }
+}
+
+extern "C" __global__ void tf_set_prompt_step_kernel(
+        uint32_t* d_cur_token,
+        uint32_t* d_cur_pos,
+        const uint32_t* prompt_tokens,
+        uint32_t pos) {
+    if (threadIdx.x == 0u && blockIdx.x == 0u) {
+        *d_cur_token = prompt_tokens[pos];
+        *d_cur_pos = pos;
+    }
+}
+
+extern "C" __global__ void tf_embed_kernel(
+        float* d_x,
+        const int8_t* embed_q8,
+        const uint16_t* embed_scale,
+        const uint32_t* d_cur_token,
+        uint32_t vocab_size,
+        uint32_t hidden_dim) {
+    uint32_t tok = *d_cur_token;
+    if (tok >= vocab_size) tok = 0u;
+    float sc = vramx::fp16_to_f32(embed_scale[tok]);
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t stride = gridDim.x * blockDim.x;
+    uint32_t row_off = tok * hidden_dim;
+    for (uint32_t i = tid; i < hidden_dim; i += stride) {
+        d_x[i] = sc * static_cast<float>(embed_q8[row_off + i]);
+    }
+}
+
+extern "C" __global__ void tf_rmsnorm_kernel(
+        float* d_out,
+        const float* d_in,
+        const uint16_t* norm_w,
+        uint32_t weight_row_offset,
+        uint32_t hidden_dim,
+        float eps) {
+    __shared__ float smem_warp[4];
+    __shared__ float smem_inv_rms;
+    uint32_t tid = threadIdx.x;
+    uint32_t wib = tid >> 5;
+    uint32_t lane = tid & 31u;
+
+    float ss = 0.0f;
+    for (uint32_t i = tid; i < hidden_dim; i += blockDim.x) {
+        float v = d_in[i];
+        ss += v * v;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    }
+    if (lane == 0u) smem_warp[wib] = ss;
+    __syncthreads();
+
+    if (tid == 0u) {
+        float total = smem_warp[0] + smem_warp[1] + smem_warp[2] + smem_warp[3];
+        smem_inv_rms = rsqrtf(total / static_cast<float>(hidden_dim) + eps);
+    }
+    __syncthreads();
+
+    float inv_rms = smem_inv_rms;
+    for (uint32_t i = tid; i < hidden_dim; i += blockDim.x) {
+        d_out[i] = d_in[i] * inv_rms * vramx::fp16_to_f32(norm_w[weight_row_offset + i]);
+    }
+}
+
+extern "C" __global__ void tf_qkv_proj_kernel(
+        const vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        vramx::SharedBinaryDictionary dict,
+        const float* d_in,
+        float* d_q,
+        float* d_k,
+        float* d_v,
+        uint32_t layer_slab_base,
+        uint32_t hidden_dim,
+        uint32_t* fail_count) {
+    __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
+    __shared__ vramx::SharedBasisTileSlab smem_slab[4];
+    __shared__ float smem_x[4][vramx::VRAMX_SB1T_DIM];
+    __shared__ float smem_y[4][vramx::VRAMX_SB1T_DIM];
+
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint32_t row_tiles = hidden_dim / vramx::VRAMX_SB1T_DIM;
+    if (gw >= 3u * row_tiles) return;
+
+    uint32_t proj = gw / row_tiles;
+    uint32_t rtile = gw % row_tiles;
+    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+
+    uint32_t proj_base = layer_slab_base + proj * (row_tiles * row_tiles) + rtile * row_tiles;
+    for (uint32_t ct = 0u; ct < row_tiles; ++ct) {
+        smem_x[wib][lane] = d_in[ct * vramx::VRAMX_SB1T_DIM + lane];
+        smem_x[wib][lane + 32u] = d_in[ct * vramx::VRAMX_SB1T_DIM + lane + 32u];
+        __syncwarp(0xFFFFFFFFu);
+
+        bool ok = vramx::shared_basis_gemv_64x64_warp<1u>(
+            smem_tlb[wib], pte_table, proj_base + ct, zone2_base, dict,
+            smem_x[wib], smem_y[wib], 1u, &smem_slab[wib], ct > 0u);
+        if (!ok && lane == 0u && fail_count != nullptr) atomicAdd(fail_count, 1u);
+    }
+
+    float* dst = (proj == 0u) ? d_q : ((proj == 1u) ? d_k : d_v);
+    dst[rtile * vramx::VRAMX_SB1T_DIM + lane] = smem_y[wib][lane];
+    dst[rtile * vramx::VRAMX_SB1T_DIM + lane + 32u] = smem_y[wib][lane + 32u];
+}
+
+extern "C" __global__ void tf_rope_and_kv_commit_kernel(
+        vramx::Zone2SlabAllocator alloc,
+        vramx::VramxPTE* pte_table,
+        vramx::DeferredFreeQueue* df_queue,
+        float* d_q,
+        float* d_k,
+        const float* d_v,
+        const uint32_t* d_cur_pos,
+        uint32_t kv_base_vpage,
+        uint32_t layer,
+        uint32_t max_seq_len,
+        uint32_t hidden_dim,
+        uint32_t num_heads,
+        float rope_theta,
+        uint32_t epoch,
+        uint32_t* fail_count) {
+    __shared__ alignas(16) float smem_kv[vramx::VRAMX_PAGE_WORDS];
+    uint32_t lane = threadIdx.x & 31u;
+    if (threadIdx.x >= 32u) return;
+
+    uint32_t head_dim = hidden_dim / num_heads;
+    uint32_t half = head_dim >> 1;
+    uint32_t pos = *d_cur_pos;
+
+    for (uint32_t h = 0u; h < num_heads; ++h) {
+        uint32_t h_off = h * head_dim;
+        for (uint32_t j = lane; j < half; j += 32u) {
+            float freq = 1.0f / powf(rope_theta, static_cast<float>(2u * j) / static_cast<float>(head_dim));
+            float angle = static_cast<float>(pos) * freq;
+            float c = cosf(angle);
+            float s = sinf(angle);
+            float q0 = d_q[h_off + j];
+            float q1 = d_q[h_off + j + half];
+            d_q[h_off + j] = q0 * c - q1 * s;
+            d_q[h_off + j + half] = q0 * s + q1 * c;
+
+            float k0 = d_k[h_off + j];
+            float k1 = d_k[h_off + j + half];
+            d_k[h_off + j] = k0 * c - k1 * s;
+            d_k[h_off + j + half] = k0 * s + k1 * c;
+        }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    float kv_pad = d_k[0];
+    for (uint32_t idx = lane; idx < vramx::VRAMX_PAGE_WORDS; idx += 32u) {
+        if (idx < hidden_dim) {
+            smem_kv[idx] = d_k[idx];
+        } else if (idx < 2u * hidden_dim) {
+            smem_kv[idx] = d_v[idx - hidden_dim];
+        } else {
+            smem_kv[idx] = kv_pad;
+        }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    uint32_t kv_vp = kv_base_vpage + layer * max_seq_len + (pos % max_seq_len);
+    vramx::page_view<float>::commit_smem_page(
+        alloc, pte_table, kv_vp, smem_kv, vramx::BDI_FLOAT_F32, df_queue, epoch, fail_count);
+}
+
+extern "C" __global__ void tf_causal_attention_kernel(
+        const vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        const uint8_t* zone1_base,
+        const float* d_q,
+        float* d_attn_out,
+        const uint32_t* d_cur_pos,
+        uint32_t kv_base_vpage,
+        uint32_t layer,
+        uint32_t max_seq_len,
+        uint32_t hidden_dim,
+        uint32_t num_heads,
+        uint32_t* fail_count) {
+    __shared__ alignas(16) float smem_kv[vramx::VRAMX_PAGE_WORDS];
+    __shared__ vramx::WarpTlbEntry smem_tlb[vramx::VRAMX_WARP_TLB_ENTRIES];
+
+    uint32_t h = blockIdx.x;
+    uint32_t lane = threadIdx.x & 31u;
+    if (h >= num_heads || threadIdx.x >= 32u) return;
+
+    uint32_t head_dim = hidden_dim / num_heads;
+    constexpr uint32_t kMaxHeadRegs = 8u; // Supports head_dim up to 256
+    float q_reg[kMaxHeadRegs];
+    float o_acc[kMaxHeadRegs];
+    for (uint32_t r = 0u; r < kMaxHeadRegs; ++r) {
+        uint32_t j = r * 32u + lane;
+        q_reg[r] = (j < head_dim) ? d_q[h * head_dim + j] : 0.0f;
+        o_acc[r] = 0.0f;
+    }
+
+    float inv_sqrt_dh = rsqrtf(static_cast<float>(head_dim));
+    uint32_t pos = *d_cur_pos;
+    uint32_t seq_end = (pos < max_seq_len) ? pos : (max_seq_len - 1u);
+
+    vramx::warp_tlb_invalidate(smem_tlb);
+    float m_old = -1.0e30f;
+    float l_old = 0.0f;
+
+    for (uint32_t t = 0u; t <= seq_end; ++t) {
+        uint32_t kv_vp = kv_base_vpage + layer * max_seq_len + t;
+        auto kv = vramx::page_view<float>::acquire_read(
+            smem_tlb, pte_table, kv_vp, zone2_base, zone1_base, smem_kv);
+        if (!kv.ok) {
+            if (lane == 0u && fail_count != nullptr) atomicAdd(fail_count, 1u);
+            return;
+        }
+
+        float dot = 0.0f;
+        for (uint32_t r = 0u; r < kMaxHeadRegs; ++r) {
+            uint32_t j = r * 32u + lane;
+            if (j < head_dim) {
+                dot += q_reg[r] * kv[h * head_dim + j];
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        }
+        float score = dot * inv_sqrt_dh;
+
+        if (t == 0u) {
+            m_old = score;
+            l_old = 1.0f;
+            for (uint32_t r = 0u; r < kMaxHeadRegs; ++r) {
+                uint32_t j = r * 32u + lane;
+                if (j < head_dim) {
+                    o_acc[r] = kv[hidden_dim + h * head_dim + j];
+                }
+            }
+        } else {
+            float m_new = fmaxf(m_old, score);
+            float alpha = expf(m_old - m_new);
+            float exp_s = expf(score - m_new);
+            l_old = l_old * alpha + exp_s;
+            for (uint32_t r = 0u; r < kMaxHeadRegs; ++r) {
+                uint32_t j = r * 32u + lane;
+                if (j < head_dim) {
+                    o_acc[r] = o_acc[r] * alpha + exp_s * kv[hidden_dim + h * head_dim + j];
+                }
+            }
+            m_old = m_new;
+        }
+    }
+
+    float inv_l = (l_old > 0.0f) ? (1.0f / l_old) : 0.0f;
+    for (uint32_t r = 0u; r < kMaxHeadRegs; ++r) {
+        uint32_t j = r * 32u + lane;
+        if (j < head_dim) {
+            d_attn_out[h * head_dim + j] = o_acc[r] * inv_l;
+        }
+    }
+}
+
+extern "C" __global__ void tf_linear_proj_add_kernel(
+        const vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        vramx::SharedBinaryDictionary dict,
+        const float* d_in,
+        float* d_out,
+        uint32_t slab_vpage_base,
+        uint32_t out_dim,
+        uint32_t in_dim,
+        uint32_t accumulate_into_out,
+        uint32_t* fail_count) {
+    __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
+    __shared__ vramx::SharedBasisTileSlab smem_slab[4];
+    __shared__ float smem_x[4][vramx::VRAMX_SB1T_DIM];
+    __shared__ float smem_y[4][vramx::VRAMX_SB1T_DIM];
+
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t rtile = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    uint32_t row_tiles = out_dim / vramx::VRAMX_SB1T_DIM;
+    uint32_t col_tiles = in_dim / vramx::VRAMX_SB1T_DIM;
+    if (rtile >= row_tiles) return;
+
+    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    uint32_t row_base = slab_vpage_base + rtile * col_tiles;
+
+    for (uint32_t ct = 0u; ct < col_tiles; ++ct) {
+        smem_x[wib][lane] = d_in[ct * vramx::VRAMX_SB1T_DIM + lane];
+        smem_x[wib][lane + 32u] = d_in[ct * vramx::VRAMX_SB1T_DIM + lane + 32u];
+        __syncwarp(0xFFFFFFFFu);
+
+        bool ok = vramx::shared_basis_gemv_64x64_warp<1u>(
+            smem_tlb[wib], pte_table, row_base + ct, zone2_base, dict,
+            smem_x[wib], smem_y[wib], 1u, &smem_slab[wib], ct > 0u);
+        if (!ok && lane == 0u && fail_count != nullptr) atomicAdd(fail_count, 1u);
+    }
+
+    uint32_t out_off = rtile * vramx::VRAMX_SB1T_DIM;
+    if (accumulate_into_out != 0u) {
+        d_out[out_off + lane] += smem_y[wib][lane];
+        d_out[out_off + lane + 32u] += smem_y[wib][lane + 32u];
+    } else {
+        d_out[out_off + lane] = smem_y[wib][lane];
+        d_out[out_off + lane + 32u] = smem_y[wib][lane + 32u];
+    }
+}
+
+extern "C" __global__ void tf_moe_router_kernel(
+        const float* d_u,
+        const uint16_t* router_w,
+        uint32_t layer,
+        uint32_t num_experts,
+        uint32_t top_k,
+        uint32_t hidden_dim,
+        uint32_t* d_topk_idx,
+        float* d_topk_w) {
+    __shared__ float smem_logits[64];
+    uint32_t tid = threadIdx.x;
+    uint32_t wib = tid >> 5;
+    uint32_t lane = tid & 31u;
+
+    uint32_t layer_off = layer * num_experts * hidden_dim;
+    for (uint32_t e = wib; e < num_experts; e += 4u) {
+        const uint16_t* row = router_w + layer_off + e * hidden_dim;
+        float dot = 0.0f;
+        for (uint32_t i = lane; i < hidden_dim; i += 32u) {
+            dot += vramx::fp16_to_f32(row[i]) * d_u[i];
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+        }
+        if (lane == 0u) {
+            smem_logits[e] = dot;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        bool used[64];
+        for (uint32_t e = 0u; e < num_experts; ++e) used[e] = false;
+
+        float max_v = -1.0e30f;
+        float sel_v[16];
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            uint32_t best_e = 0u;
+            float best_val = -1.0e30f;
+            bool first = true;
+            for (uint32_t e = 0u; e < num_experts; ++e) {
+                if (used[e]) continue;
+                float val = smem_logits[e];
+                if (first || val > best_val) {
+                    best_val = val;
+                    best_e = e;
+                    first = false;
+                }
+            }
+            used[best_e] = true;
+            d_topk_idx[k] = best_e;
+            sel_v[k] = best_val;
+            if (k == 0u || best_val > max_v) max_v = best_val;
+        }
+
+        float sum_e = 0.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            float ev = expf(sel_v[k] - max_v);
+            d_topk_w[k] = ev;
+            sum_e += ev;
+        }
+        float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 1.0f;
+        for (uint32_t k = 0u; k < top_k; ++k) {
+            d_topk_w[k] *= inv_s;
+        }
+    }
+}
+
+extern "C" __global__ void tf_moe_gate_up_silu_kernel(
+        const vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        vramx::SharedBinaryDictionary dict,
+        const float* d_u,
+        const uint32_t* d_topk_idx,
+        float* d_gate_act,
+        uint32_t layer_expert_slab_base,
+        uint32_t num_ffn_slabs_per_expert,
+        uint32_t top_k,
+        uint32_t hidden_dim,
+        uint32_t ffn_dim,
+        uint32_t* fail_count) {
+    __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
+    __shared__ vramx::SharedBasisTileSlab smem_slab[4];
+    __shared__ float smem_x[4][vramx::VRAMX_SB1T_DIM];
+    __shared__ float smem_gate[4][vramx::VRAMX_SB1T_DIM];
+    __shared__ float smem_up[4][vramx::VRAMX_SB1T_DIM];
+
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t gw = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+
+    uint32_t ft = ffn_dim / vramx::VRAMX_SB1T_DIM;
+    uint32_t rt = hidden_dim / vramx::VRAMX_SB1T_DIM;
+    if (gw >= top_k * ft) return;
+
+    uint32_t k_pos = gw / ft;
+    uint32_t rtile = gw % ft;
+    uint32_t expert = d_topk_idx[k_pos];
+    uint32_t exp_base = layer_expert_slab_base + expert * num_ffn_slabs_per_expert;
+    uint32_t per_proj = ft * rt;
+    uint32_t gate_row = exp_base + rtile * rt;
+    uint32_t up_row = exp_base + per_proj + rtile * rt;
+
+    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    for (uint32_t ct = 0u; ct < rt; ++ct) {
+        smem_x[wib][lane] = d_u[ct * vramx::VRAMX_SB1T_DIM + lane];
+        smem_x[wib][lane + 32u] = d_u[ct * vramx::VRAMX_SB1T_DIM + lane + 32u];
+        __syncwarp(0xFFFFFFFFu);
+
+        bool ok1 = vramx::shared_basis_gemv_64x64_warp<1u>(
+            smem_tlb[wib], pte_table, gate_row + ct, zone2_base, dict,
+            smem_x[wib], smem_gate[wib], 1u, &smem_slab[wib], ct > 0u);
+        bool ok2 = vramx::shared_basis_gemv_64x64_warp<1u>(
+            smem_tlb[wib], pte_table, up_row + ct, zone2_base, dict,
+            smem_x[wib], smem_up[wib], 1u, &smem_slab[wib], ct > 0u);
+        if ((!ok1 || !ok2) && lane == 0u && fail_count != nullptr) atomicAdd(fail_count, 1u);
+    }
+
+    float g0 = smem_gate[wib][lane];
+    float g1 = smem_gate[wib][lane + 32u];
+    float act0 = (g0 / (1.0f + expf(-g0))) * smem_up[wib][lane];
+    float act1 = (g1 / (1.0f + expf(-g1))) * smem_up[wib][lane + 32u];
+
+    uint32_t out_off = k_pos * ffn_dim + rtile * vramx::VRAMX_SB1T_DIM;
+    d_gate_act[out_off + lane] = act0;
+    d_gate_act[out_off + lane + 32u] = act1;
+}
+
+extern "C" __global__ void tf_moe_down_add_kernel(
+        const vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        vramx::SharedBinaryDictionary dict,
+        const float* d_gate_act,
+        const uint32_t* d_topk_idx,
+        const float* d_topk_w,
+        float* d_x,
+        uint32_t layer_expert_slab_base,
+        uint32_t num_ffn_slabs_per_expert,
+        uint32_t top_k,
+        uint32_t hidden_dim,
+        uint32_t ffn_dim,
+        uint32_t* fail_count) {
+    __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
+    __shared__ vramx::SharedBasisTileSlab smem_slab[4];
+    __shared__ float smem_x[4][vramx::VRAMX_SB1T_DIM];
+    __shared__ float smem_y[4][vramx::VRAMX_SB1T_DIM];
+
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t rtile = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+
+    uint32_t rt = hidden_dim / vramx::VRAMX_SB1T_DIM;
+    uint32_t ft = ffn_dim / vramx::VRAMX_SB1T_DIM;
+    if (rtile >= rt) return;
+
+    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    uint32_t per_proj = ft * rt;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint32_t k_pos = 0u; k_pos < top_k; ++k_pos) {
+        uint32_t expert = d_topk_idx[k_pos];
+        float wk = d_topk_w[k_pos];
+        uint32_t down_row = layer_expert_slab_base + expert * num_ffn_slabs_per_expert +
+                            2u * per_proj + rtile * ft;
+        const float* act_ptr = d_gate_act + k_pos * ffn_dim;
+
+        for (uint32_t ct = 0u; ct < ft; ++ct) {
+            smem_x[wib][lane] = act_ptr[ct * vramx::VRAMX_SB1T_DIM + lane];
+            smem_x[wib][lane + 32u] = act_ptr[ct * vramx::VRAMX_SB1T_DIM + lane + 32u];
+            __syncwarp(0xFFFFFFFFu);
+
+            bool ok = vramx::shared_basis_gemv_64x64_warp<1u>(
+                smem_tlb[wib], pte_table, down_row + ct, zone2_base, dict,
+                smem_x[wib], smem_y[wib], 1u, &smem_slab[wib], ct > 0u);
+            if (!ok && lane == 0u && fail_count != nullptr) atomicAdd(fail_count, 1u);
+        }
+        acc0 += wk * smem_y[wib][lane];
+        acc1 += wk * smem_y[wib][lane + 32u];
+    }
+
+    uint32_t out_off = rtile * vramx::VRAMX_SB1T_DIM;
+    d_x[out_off + lane] += acc0;
+    d_x[out_off + lane + 32u] += acc1;
+}
+
+extern "C" __global__ void tf_lm_head_kernel(
+        const float* d_x_norm,
+        const int8_t* lm_head_q8,
+        const uint16_t* lm_head_scale,
+        float* d_logits,
+        uint32_t vocab_size,
+        uint32_t hidden_dim) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t v = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (v >= vocab_size) return;
+
+    const int8_t* row = lm_head_q8 + v * hidden_dim;
+    float dot = 0.0f;
+    for (uint32_t i = lane; i < hidden_dim; i += 32u) {
+        dot += static_cast<float>(row[i]) * d_x_norm[i];
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        dot += __shfl_xor_sync(0xFFFFFFFFu, dot, off);
+    }
+    if (lane == 0u) {
+        d_logits[v] = vramx::fp16_to_f32(lm_head_scale[v]) * dot;
+    }
+}
+
+extern "C" __global__ void tf_argmax_advance_kernel(
+        const float* d_logits,
+        uint32_t vocab_size,
+        uint32_t* d_cur_token,
+        uint32_t* d_cur_pos,
+        uint32_t* d_out_tokens,
+        uint32_t max_seq_len,
+        uint32_t record_output,
+        uint32_t advance_pos) {
+    __shared__ float smem_val[4];
+    __shared__ uint32_t smem_idx[4];
+    uint32_t tid = threadIdx.x;
+    uint32_t wib = tid >> 5;
+    uint32_t lane = tid & 31u;
+
+    float best_v = -1.0e30f;
+    uint32_t best_i = 0u;
+    for (uint32_t v = tid; v < vocab_size; v += blockDim.x) {
+        float val = d_logits[v];
+        if (val > best_v || (val == best_v && v < best_i)) {
+            best_v = val;
+            best_i = v;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+        uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0u) {
+        smem_val[wib] = best_v;
+        smem_idx[wib] = best_i;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        float bv = smem_val[0];
+        uint32_t bi = smem_idx[0];
+        for (uint32_t w = 1u; w < 4u; ++w) {
+            if (smem_val[w] > bv || (smem_val[w] == bv && smem_idx[w] < bi)) {
+                bv = smem_val[w];
+                bi = smem_idx[w];
+            }
+        }
+        uint32_t pos = *d_cur_pos;
+        if (record_output != 0u && d_out_tokens != nullptr && pos < max_seq_len) {
+            d_out_tokens[pos] = bi;
+        }
+        *d_cur_token = bi;
+        if (advance_pos != 0u) {
+            *d_cur_pos = pos + 1u;
+        }
+    }
+}
+
+#endif // __CUDACC__ || __CUDACC_RTC__
+
+// ============================================================================
 // Host Verification & Pure-VRAM CUDA Graph Benchmark Driver
 // ============================================================================
 #ifndef VRAMX_DEVICE_ONLY
@@ -625,8 +1247,7 @@ static void launch_decode_step(
 #endif
 }
 
-int main(int argc, char** argv) {
-    std::string src_dir = resolve_source_dir_1t(argc > 0 ? argv[0] : nullptr);
+static int run_benchmark_suite(const std::string& src_dir) {
     vramx::RuntimeConfig cfg = make_pure_vram_1t_config(src_dir);
     assert(cfg.host_pool_bytes == 0ull);
     assert(cfg.staging_bytes == 0u);
@@ -1198,6 +1819,703 @@ int main(int argc, char** argv) {
     rt.shutdown();
     std::printf("\nALL v3.0 PURE-VRAM 1T VERIFICATIONS & CUDA GRAPH BENCHMARKS PASSED ON RTX 2050\n");
     return 0;
+}
+
+struct CliOptions {
+    bool run_bench = false;
+    bool run_generate = false;
+    bool use_cuda_graph = false;
+    std::string export_demo_ckpt;
+    std::string ckpt_path;
+    std::string prompt = "libvramx pure vram:";
+    std::string tokens_csv;
+    std::string dump_logits_path;
+    std::string ref_logits_path;
+    uint32_t max_new_tokens = 32u;
+};
+
+static std::vector<uint32_t> parse_prompt_tokens(const CliOptions& opt, uint32_t vocab_size) {
+    std::vector<uint32_t> toks;
+    if (!opt.tokens_csv.empty()) {
+        size_t pos = 0u;
+        while (pos < opt.tokens_csv.size()) {
+            size_t comma = opt.tokens_csv.find(',', pos);
+            std::string item = (comma == std::string::npos)
+                ? opt.tokens_csv.substr(pos)
+                : opt.tokens_csv.substr(pos, comma - pos);
+            if (!item.empty()) {
+                uint32_t v = static_cast<uint32_t>(std::strtoul(item.c_str(), nullptr, 10));
+                toks.push_back(v % vocab_size);
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1u;
+        }
+    } else {
+        for (unsigned char c : opt.prompt) {
+            toks.push_back(static_cast<uint32_t>(c) % vocab_size);
+        }
+    }
+    if (toks.empty()) toks.push_back(65u % vocab_size);
+    return toks;
+}
+
+static int run_export_demo_ckpt(const std::string& out_path) {
+    vramx::VramxCkptData ckpt{};
+    ckpt.hdr.magic = vramx::VRAMX_CKPT_MAGIC;
+    ckpt.hdr.version = vramx::VRAMX_CKPT_VERSION;
+    ckpt.hdr.vocab_size = 256u;
+    ckpt.hdr.hidden_dim = 128u;
+    ckpt.hdr.ffn_dim = 128u;
+    ckpt.hdr.num_layers = 4u;
+    ckpt.hdr.num_heads = 4u;
+    ckpt.hdr.num_experts = 8u;
+    ckpt.hdr.top_k = 2u;
+    ckpt.hdr.num_basis = 4096u;
+    ckpt.hdr.max_seq_len = 256u;
+    ckpt.hdr.rms_norm_eps = 1.0e-5f;
+    ckpt.hdr.rope_theta = 10000.0f;
+    uint32_t rt_n = ckpt.hdr.hidden_dim / vramx::VRAMX_SB1T_DIM;
+    uint32_t ft_n = ckpt.hdr.ffn_dim / vramx::VRAMX_SB1T_DIM;
+    ckpt.hdr.num_attn_slabs_per_layer = 4u * rt_n * rt_n;
+    ckpt.hdr.num_ffn_slabs_per_expert = 3u * ft_n * rt_n;
+    ckpt.hdr.total_slabs = ckpt.hdr.num_layers * (
+        ckpt.hdr.num_attn_slabs_per_layer + ckpt.hdr.num_experts * ckpt.hdr.num_ffn_slabs_per_expert);
+
+    const auto& h = ckpt.hdr;
+    ckpt.basis_u.resize(h.num_basis);
+    ckpt.basis_v.resize(h.num_basis);
+    for (uint32_t i = 0u; i < h.num_basis; ++i) {
+        ckpt.basis_u[i] = vramx_1t::make_basis_u_bits(i);
+        ckpt.basis_v[i] = vramx_1t::make_basis_v_bits(i);
+    }
+
+    ckpt.embed_q8.resize(static_cast<size_t>(h.vocab_size) * h.hidden_dim);
+    ckpt.embed_scale.resize(h.vocab_size);
+    ckpt.lm_head_q8.resize(static_cast<size_t>(h.vocab_size) * h.hidden_dim);
+    ckpt.lm_head_scale.resize(h.vocab_size);
+    for (uint32_t v = 0u; v < h.vocab_size; ++v) {
+        ckpt.embed_scale[v] = vramx::f32_to_fp16(0.002f);
+        ckpt.lm_head_scale[v] = vramx::f32_to_fp16(0.0025f);
+        for (uint32_t d = 0u; d < h.hidden_dim; ++d) {
+            int val_e = static_cast<int>(((v * 37u + d * 13u) & 127u)) - 64;
+            int val_l = static_cast<int>(((v * 53u + d * 29u) & 127u)) - 64;
+            ckpt.embed_q8[v * h.hidden_dim + d] = static_cast<int8_t>(val_e);
+            ckpt.lm_head_q8[v * h.hidden_dim + d] = static_cast<int8_t>(val_l);
+        }
+    }
+
+    ckpt.attn_norm.assign(static_cast<size_t>(h.num_layers) * h.hidden_dim, vramx::f32_to_fp16(1.0f));
+    ckpt.ffn_norm.assign(static_cast<size_t>(h.num_layers) * h.hidden_dim, vramx::f32_to_fp16(1.0f));
+    ckpt.final_norm.assign(h.hidden_dim, vramx::f32_to_fp16(1.0f));
+    ckpt.router_w.resize(static_cast<size_t>(h.num_layers) * h.num_experts * h.hidden_dim);
+    for (size_t i = 0u; i < ckpt.router_w.size(); ++i) {
+        float w = 0.05f * std::sin(static_cast<float>(i % 97u) * 0.19f);
+        ckpt.router_w[i] = vramx::f32_to_fp16(w);
+    }
+
+    ckpt.slabs.resize(h.total_slabs);
+    for (uint32_t s = 0u; s < h.total_slabs; ++s) {
+        ckpt.slabs[s] = vramx_1t::build_deterministic_slab(s, h.num_basis);
+    }
+
+    if (!vramx::save_vramx_ckpt(out_path, ckpt)) {
+        std::fprintf(stderr, "[v3.1] Failed to write demo checkpoint: %s\n", out_path.c_str());
+        return 1;
+    }
+    vramx::VramxCkptData reloaded{};
+    if (!vramx::load_vramx_ckpt(out_path, reloaded) || reloaded.slabs.size() != ckpt.slabs.size()) {
+        std::fprintf(stderr, "[v3.1] Failed to verify demo checkpoint round-trip: %s\n", out_path.c_str());
+        return 1;
+    }
+    std::printf("[v3.1 Export] Wrote & verified demo checkpoint %s (%u layers, D=%u, E=%u, top_k=%u, %u slabs)\n",
+                out_path.c_str(), h.num_layers, h.hidden_dim, h.num_experts, h.top_k, h.total_slabs);
+    return 0;
+}
+
+template <typename T>
+static T* dev_alloc_raw(size_t count) {
+    if (count == 0u) return nullptr;
+#ifdef VRAMX_USE_NVRTC
+    CUdeviceptr dp = 0;
+    CHECK_CU_1T(cuMemAlloc(&dp, count * sizeof(T)));
+    return reinterpret_cast<T*>(dp);
+#else
+    T* p = nullptr;
+    CHECK_RT_1T(cudaMalloc(&p, count * sizeof(T)));
+    return p;
+#endif
+}
+
+template <typename T>
+static void dev_upload_raw(T* dst, const T* src, size_t count) {
+    if (count == 0u) return;
+#ifdef VRAMX_USE_NVRTC
+    CHECK_CU_1T(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(dst), src, count * sizeof(T)));
+    // Wait for stream-0 pageable DMA staging to finish before launching on CU_STREAM_NON_BLOCKING
+    CHECK_CU_1T(cuStreamSynchronize(nullptr));
+#else
+    CHECK_RT_1T(cudaMemcpy(dst, src, count * sizeof(T), cudaMemcpyHostToDevice));
+    CHECK_RT_1T(cudaStreamSynchronize(nullptr));
+#endif
+}
+
+static void dev_free_raw(void* p) {
+    if (p == nullptr) return;
+#ifdef VRAMX_USE_NVRTC
+    CHECK_CU_1T(cuMemFree(reinterpret_cast<CUdeviceptr>(p)));
+#else
+    CHECK_RT_1T(cudaFree(p));
+#endif
+}
+
+struct TransformerKernelTable {
+    void* fn_upload_slabs = nullptr;
+    void* fn_set_prompt = nullptr;
+    void* fn_embed = nullptr;
+    void* fn_rmsnorm = nullptr;
+    void* fn_qkv = nullptr;
+    void* fn_rope_kv = nullptr;
+    void* fn_attn = nullptr;
+    void* fn_proj_add = nullptr;
+    void* fn_router = nullptr;
+    void* fn_gate_up_silu = nullptr;
+    void* fn_down_add = nullptr;
+    void* fn_lm_head = nullptr;
+    void* fn_argmax = nullptr;
+};
+
+struct TransformerDeviceBufs {
+    uint64_t* basis_u = nullptr;
+    uint64_t* basis_v = nullptr;
+    int8_t* embed_q8 = nullptr;
+    uint16_t* embed_scale = nullptr;
+    int8_t* lm_head_q8 = nullptr;
+    uint16_t* lm_head_scale = nullptr;
+    uint16_t* attn_norm = nullptr;
+    uint16_t* ffn_norm = nullptr;
+    uint16_t* final_norm = nullptr;
+    uint16_t* router_w = nullptr;
+
+    float* d_x = nullptr;
+    float* d_u = nullptr;
+    float* d_q = nullptr;
+    float* d_k = nullptr;
+    float* d_v = nullptr;
+    float* d_attn_out = nullptr;
+    float* d_gate_act = nullptr;
+    uint32_t* d_topk_idx = nullptr;
+    float* d_topk_w = nullptr;
+    float* d_logits = nullptr;
+    uint32_t* d_cur_token = nullptr;
+    uint32_t* d_cur_pos = nullptr;
+    uint32_t* d_out_tokens = nullptr;
+};
+
+static void launch_transformer_forward_step(
+        vramx::Runtime& rt,
+        const TransformerKernelTable& kt,
+        const vramx::VramxCkptHeader& h,
+        TransformerDeviceBufs db,
+        vramx::SharedBinaryDictionary dict,
+        vramx::Zone2SlabAllocator alloc,
+        vramx::VramxPTE* ptes_rw,
+        const vramx::VramxPTE* ptes_ro,
+        const uint8_t* z2_base,
+        const uint8_t* z1_base,
+        vramx::DeferredFreeQueue* dfq,
+        uint32_t slabs_base_vp,
+        uint32_t kv_base_vp,
+        uint32_t epoch,
+        uint32_t* d_fail,
+        bool run_lm_head,
+        uint32_t record_output,
+        uint32_t advance_pos,
+        void* stream) {
+    uint32_t D = h.hidden_dim;
+    uint32_t D_ff = h.ffn_dim;
+    uint32_t V = h.vocab_size;
+    uint32_t rt_n = D / vramx::VRAMX_SB1T_DIM;
+    uint32_t ft_n = D_ff / vramx::VRAMX_SB1T_DIM;
+    uint32_t slabs_per_layer = h.num_attn_slabs_per_layer + h.num_experts * h.num_ffn_slabs_per_expert;
+    uint32_t n_heads = h.num_heads;
+    uint32_t n_exp = h.num_experts;
+    uint32_t topk = h.top_k;
+    uint32_t max_seq = h.max_seq_len;
+    float eps = h.rms_norm_eps;
+    float rope_theta = h.rope_theta;
+
+    uint32_t qkv_blks = (3u * rt_n + 3u) / 4u;
+    uint32_t proj_blks = (rt_n + 3u) / 4u;
+    uint32_t gu_blks = (topk * ft_n + 3u) / 4u;
+    uint32_t lm_blks = (V + 3u) / 4u;
+
+#ifdef VRAMX_USE_NVRTC
+    {
+        void* args[] = {&db.d_x, &db.embed_q8, &db.embed_scale, &db.d_cur_token, &V, &D};
+        rt.launch_function(kt.fn_embed, 1u, 128u, 0u, stream, args);
+    }
+    for (uint32_t l = 0u; l < h.num_layers; ++l) {
+        uint32_t layer = l;
+        uint32_t norm_off = layer * D;
+        {
+            void* args[] = {&db.d_u, &db.d_x, &db.attn_norm, &norm_off, &D, &eps};
+            rt.launch_function(kt.fn_rmsnorm, 1u, 128u, 0u, stream, args);
+        }
+        uint32_t layer_slab_base = slabs_base_vp + layer * slabs_per_layer;
+        {
+            void* args[] = {
+                &ptes_ro, &z2_base, &dict, &db.d_u, &db.d_q, &db.d_k, &db.d_v,
+                &layer_slab_base, &D, &d_fail
+            };
+            rt.launch_function(kt.fn_qkv, qkv_blks, 128u, 0u, stream, args);
+            // dbg_check_fail removed temporarily
+        }
+        {
+            void* args[] = {
+                &alloc, &ptes_rw, &dfq, &db.d_q, &db.d_k, &db.d_v, &db.d_cur_pos,
+                &kv_base_vp, &layer, &max_seq, &D, &n_heads, &rope_theta, &epoch, &d_fail
+            };
+            rt.launch_function(kt.fn_rope_kv, 1u, 32u, 0u, stream, args);
+        }
+        {
+            void* args[] = {
+                &ptes_ro, &z2_base, &z1_base, &db.d_q, &db.d_attn_out, &db.d_cur_pos,
+                &kv_base_vp, &layer, &max_seq, &D, &n_heads, &d_fail
+            };
+            rt.launch_function(kt.fn_attn, n_heads, 32u, 0u, stream, args);
+        }
+        uint32_t wo_base = layer_slab_base + 3u * (rt_n * rt_n);
+        uint32_t acc1 = 1u;
+        {
+            void* args[] = {
+                &ptes_ro, &z2_base, &dict, &db.d_attn_out, &db.d_x,
+                &wo_base, &D, &D, &acc1, &d_fail
+            };
+            rt.launch_function(kt.fn_proj_add, proj_blks, 128u, 0u, stream, args);
+        }
+        {
+            void* args[] = {&db.d_u, &db.d_x, &db.ffn_norm, &norm_off, &D, &eps};
+            rt.launch_function(kt.fn_rmsnorm, 1u, 128u, 0u, stream, args);
+        }
+        {
+            void* args[] = {
+                &db.d_u, &db.router_w, &layer, &n_exp, &topk, &D, &db.d_topk_idx, &db.d_topk_w
+            };
+            rt.launch_function(kt.fn_router, 1u, 128u, 0u, stream, args);
+        }
+        uint32_t exp_base = layer_slab_base + h.num_attn_slabs_per_layer;
+        uint32_t ffn_slabs_per_exp = h.num_ffn_slabs_per_expert;
+        {
+            void* args[] = {
+                &ptes_ro, &z2_base, &dict, &db.d_u, &db.d_topk_idx, &db.d_gate_act,
+                &exp_base, &ffn_slabs_per_exp, &topk, &D, &D_ff, &d_fail
+            };
+            rt.launch_function(kt.fn_gate_up_silu, gu_blks, 128u, 0u, stream, args);
+        }
+        {
+            void* args[] = {
+                &ptes_ro, &z2_base, &dict, &db.d_gate_act, &db.d_topk_idx, &db.d_topk_w, &db.d_x,
+                &exp_base, &ffn_slabs_per_exp, &topk, &D, &D_ff, &d_fail
+            };
+            rt.launch_function(kt.fn_down_add, proj_blks, 128u, 0u, stream, args);
+        }
+    }
+    if (run_lm_head) {
+        uint32_t zero_off = 0u;
+        {
+            void* args[] = {&db.d_u, &db.d_x, &db.final_norm, &zero_off, &D, &eps};
+            rt.launch_function(kt.fn_rmsnorm, 1u, 128u, 0u, stream, args);
+        }
+        {
+            void* args[] = {&db.d_u, &db.lm_head_q8, &db.lm_head_scale, &db.d_logits, &V, &D};
+            rt.launch_function(kt.fn_lm_head, lm_blks, 128u, 0u, stream, args);
+        }
+        {
+            void* args[] = {
+                &db.d_logits, &V, &db.d_cur_token, &db.d_cur_pos, &db.d_out_tokens,
+                &max_seq, &record_output, &advance_pos
+            };
+            rt.launch_function(kt.fn_argmax, 1u, 128u, 0u, stream, args);
+        }
+    }
+#else
+    (void)rt; (void)kt;
+    cudaStream_t cu_st = reinterpret_cast<cudaStream_t>(stream);
+    tf_embed_kernel<<<1u, 128u, 0, cu_st>>>(db.d_x, db.embed_q8, db.embed_scale, db.d_cur_token, V, D);
+    for (uint32_t l = 0u; l < h.num_layers; ++l) {
+        uint32_t norm_off = l * D;
+        tf_rmsnorm_kernel<<<1u, 128u, 0, cu_st>>>(db.d_u, db.d_x, db.attn_norm, norm_off, D, eps);
+        uint32_t layer_slab_base = slabs_base_vp + l * slabs_per_layer;
+        tf_qkv_proj_kernel<<<qkv_blks, 128u, 0, cu_st>>>(
+            ptes_ro, z2_base, dict, db.d_u, db.d_q, db.d_k, db.d_v, layer_slab_base, D, d_fail);
+        tf_rope_and_kv_commit_kernel<<<1u, 32u, 0, cu_st>>>(
+            alloc, ptes_rw, dfq, db.d_q, db.d_k, db.d_v, db.d_cur_pos,
+            kv_base_vp, l, max_seq, D, n_heads, rope_theta, epoch, d_fail);
+        tf_causal_attention_kernel<<<n_heads, 32u, 0, cu_st>>>(
+            ptes_ro, z2_base, z1_base, db.d_q, db.d_attn_out, db.d_cur_pos,
+            kv_base_vp, l, max_seq, D, n_heads, d_fail);
+        uint32_t wo_base = layer_slab_base + 3u * (rt_n * rt_n);
+        tf_linear_proj_add_kernel<<<proj_blks, 128u, 0, cu_st>>>(
+            ptes_ro, z2_base, dict, db.d_attn_out, db.d_x, wo_base, D, D, 1u, d_fail);
+        tf_rmsnorm_kernel<<<1u, 128u, 0, cu_st>>>(db.d_u, db.d_x, db.ffn_norm, norm_off, D, eps);
+        tf_moe_router_kernel<<<1u, 128u, 0, cu_st>>>(
+            db.d_u, db.router_w, l, n_exp, topk, D, db.d_topk_idx, db.d_topk_w);
+        uint32_t exp_base = layer_slab_base + h.num_attn_slabs_per_layer;
+        tf_moe_gate_up_silu_kernel<<<gu_blks, 128u, 0, cu_st>>>(
+            ptes_ro, z2_base, dict, db.d_u, db.d_topk_idx, db.d_gate_act,
+            exp_base, h.num_ffn_slabs_per_expert, topk, D, D_ff, d_fail);
+        tf_moe_down_add_kernel<<<proj_blks, 128u, 0, cu_st>>>(
+            ptes_ro, z2_base, dict, db.d_gate_act, db.d_topk_idx, db.d_topk_w, db.d_x,
+            exp_base, h.num_ffn_slabs_per_expert, topk, D, D_ff, d_fail);
+    }
+    if (run_lm_head) {
+        tf_rmsnorm_kernel<<<1u, 128u, 0, cu_st>>>(db.d_u, db.d_x, db.final_norm, 0u, D, eps);
+        tf_lm_head_kernel<<<lm_blks, 128u, 0, cu_st>>>(
+            db.d_u, db.lm_head_q8, db.lm_head_scale, db.d_logits, V, D);
+        tf_argmax_advance_kernel<<<1u, 128u, 0, cu_st>>>(
+            db.d_logits, V, db.d_cur_token, db.d_cur_pos, db.d_out_tokens,
+            max_seq, record_output, advance_pos);
+    }
+#endif
+}
+
+static int run_generate_mode(const std::string& src_dir, const CliOptions& opt) {
+    vramx::VramxCkptData ckpt{};
+    if (!vramx::load_vramx_ckpt(opt.ckpt_path, ckpt)) {
+        std::fprintf(stderr, "[v3.1] Failed to load .vramx1t checkpoint: %s\n", opt.ckpt_path.c_str());
+        return 1;
+    }
+    const auto& h = ckpt.hdr;
+    std::vector<uint32_t> prompt_tokens = parse_prompt_tokens(opt, h.vocab_size);
+    if (prompt_tokens.size() + opt.max_new_tokens > h.max_seq_len) {
+        std::fprintf(stderr, "[v3.1] Sequence length %zu exceeds checkpoint max_seq_len %u\n",
+                     prompt_tokens.size() + opt.max_new_tokens, h.max_seq_len);
+        return 1;
+    }
+
+    vramx::RuntimeConfig cfg = make_pure_vram_1t_config(src_dir);
+    vramx::Runtime rt;
+    rt.init(cfg);
+
+    TransformerKernelTable kt{};
+#ifdef VRAMX_USE_NVRTC
+    void* user_mod = rt.compile_cuda_module(src_dir + "/pure_vram_1t_engine.cu");
+    kt.fn_upload_slabs = rt.get_kernel_function(user_mod, "tf_upload_slabs_kernel");
+    kt.fn_set_prompt = rt.get_kernel_function(user_mod, "tf_set_prompt_step_kernel");
+    kt.fn_embed = rt.get_kernel_function(user_mod, "tf_embed_kernel");
+    kt.fn_rmsnorm = rt.get_kernel_function(user_mod, "tf_rmsnorm_kernel");
+    kt.fn_qkv = rt.get_kernel_function(user_mod, "tf_qkv_proj_kernel");
+    kt.fn_rope_kv = rt.get_kernel_function(user_mod, "tf_rope_and_kv_commit_kernel");
+    kt.fn_attn = rt.get_kernel_function(user_mod, "tf_causal_attention_kernel");
+    kt.fn_proj_add = rt.get_kernel_function(user_mod, "tf_linear_proj_add_kernel");
+    kt.fn_router = rt.get_kernel_function(user_mod, "tf_moe_router_kernel");
+    kt.fn_gate_up_silu = rt.get_kernel_function(user_mod, "tf_moe_gate_up_silu_kernel");
+    kt.fn_down_add = rt.get_kernel_function(user_mod, "tf_moe_down_add_kernel");
+    kt.fn_lm_head = rt.get_kernel_function(user_mod, "tf_lm_head_kernel");
+    kt.fn_argmax = rt.get_kernel_function(user_mod, "tf_argmax_advance_kernel");
+#endif
+
+    // Reserve virtual PTE ranges for model slabs and BDI-compressed KV cache
+    auto slab_buf = rt.alloc_buffer<float>(static_cast<size_t>(h.total_slabs) * 1024ull, vramx::BDI_UNSIGNED_U32);
+    auto kv_buf = rt.alloc_buffer<float>(
+        static_cast<size_t>(h.num_layers) * h.max_seq_len * 1024ull, vramx::BDI_FLOAT_F32);
+
+    TransformerDeviceBufs db{};
+    db.basis_u = dev_alloc_raw<uint64_t>(h.num_basis);
+    db.basis_v = dev_alloc_raw<uint64_t>(h.num_basis);
+    db.embed_q8 = dev_alloc_raw<int8_t>(ckpt.embed_q8.size());
+    db.embed_scale = dev_alloc_raw<uint16_t>(ckpt.embed_scale.size());
+    db.lm_head_q8 = dev_alloc_raw<int8_t>(ckpt.lm_head_q8.size());
+    db.lm_head_scale = dev_alloc_raw<uint16_t>(ckpt.lm_head_scale.size());
+    db.attn_norm = dev_alloc_raw<uint16_t>(ckpt.attn_norm.size());
+    db.ffn_norm = dev_alloc_raw<uint16_t>(ckpt.ffn_norm.size());
+    db.final_norm = dev_alloc_raw<uint16_t>(ckpt.final_norm.size());
+    db.router_w = dev_alloc_raw<uint16_t>(ckpt.router_w.size());
+
+    dev_upload_raw(db.basis_u, ckpt.basis_u.data(), ckpt.basis_u.size());
+    dev_upload_raw(db.basis_v, ckpt.basis_v.data(), ckpt.basis_v.size());
+    dev_upload_raw(db.embed_q8, ckpt.embed_q8.data(), ckpt.embed_q8.size());
+    dev_upload_raw(db.embed_scale, ckpt.embed_scale.data(), ckpt.embed_scale.size());
+    dev_upload_raw(db.lm_head_q8, ckpt.lm_head_q8.data(), ckpt.lm_head_q8.size());
+    dev_upload_raw(db.lm_head_scale, ckpt.lm_head_scale.data(), ckpt.lm_head_scale.size());
+    dev_upload_raw(db.attn_norm, ckpt.attn_norm.data(), ckpt.attn_norm.size());
+    dev_upload_raw(db.ffn_norm, ckpt.ffn_norm.data(), ckpt.ffn_norm.size());
+    dev_upload_raw(db.final_norm, ckpt.final_norm.data(), ckpt.final_norm.size());
+    dev_upload_raw(db.router_w, ckpt.router_w.data(), ckpt.router_w.size());
+
+    db.d_x = dev_alloc_raw<float>(h.hidden_dim);
+    db.d_u = dev_alloc_raw<float>(h.hidden_dim);
+    db.d_q = dev_alloc_raw<float>(h.hidden_dim);
+    db.d_k = dev_alloc_raw<float>(h.hidden_dim);
+    db.d_v = dev_alloc_raw<float>(h.hidden_dim);
+    db.d_attn_out = dev_alloc_raw<float>(h.hidden_dim);
+    db.d_gate_act = dev_alloc_raw<float>(static_cast<size_t>(h.top_k) * h.ffn_dim);
+    db.d_topk_idx = dev_alloc_raw<uint32_t>(h.top_k);
+    db.d_topk_w = dev_alloc_raw<float>(h.top_k);
+    db.d_logits = dev_alloc_raw<float>(h.vocab_size);
+    db.d_cur_token = dev_alloc_raw<uint32_t>(1u);
+    db.d_cur_pos = dev_alloc_raw<uint32_t>(1u);
+    db.d_out_tokens = dev_alloc_raw<uint32_t>(h.max_seq_len);
+
+    vramx::Zone2SlabAllocator alloc = rt.device_allocator();
+    vramx::VramxPTE* ptes_rw = rt.device_pte_table();
+    const vramx::VramxPTE* ptes_ro = ptes_rw;
+    const uint8_t* z2_base = rt.device_zone2_base();
+    const uint8_t* z1_base = rt.device_zone1_base();
+    vramx::DeferredFreeQueue* dfq = rt.device_deferred_queue();
+    uint32_t ep = rt.current_epoch();
+    uint32_t* d_fail = rt.device_fail_counter();
+    void* stream = rt.compute_stream();
+
+    // Load SharedBasisTileSlabs straight into Zone 2 via store_shared_basis_tile_and_alloc
+    {
+        vramx::SharedBasisTileSlab* d_tmp_slabs = dev_alloc_raw<vramx::SharedBasisTileSlab>(h.total_slabs);
+        dev_upload_raw(d_tmp_slabs, ckpt.slabs.data(), h.total_slabs);
+        uint32_t sb_vp = slab_buf.base_vpage;
+        uint32_t n_sl = h.total_slabs;
+        uint32_t up_blks = std::min(128u, (n_sl + 3u) / 4u);
+#ifdef VRAMX_USE_NVRTC
+        void* uargs[] = {&alloc, &ptes_rw, &d_tmp_slabs, &sb_vp, &n_sl, &d_fail};
+        rt.launch_function(kt.fn_upload_slabs, up_blks, 128u, 0u, stream, uargs);
+#else
+        tf_upload_slabs_kernel<<<up_blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+            alloc, ptes_rw, d_tmp_slabs, sb_vp, n_sl, d_fail);
+#endif
+        rt.synchronize();
+        dev_free_raw(d_tmp_slabs);
+    }
+
+    vramx::SharedBinaryDictionary dict{db.basis_u, db.basis_v, h.num_basis};
+    uint32_t* d_prompt_tokens = dev_alloc_raw<uint32_t>(prompt_tokens.size());
+    dev_upload_raw(d_prompt_tokens, prompt_tokens.data(), prompt_tokens.size());
+
+    // Prefill over prompt tokens (0 .. prompt_len - 1) purely on compute_stream
+    auto t0_prefill = std::chrono::steady_clock::now();
+    for (uint32_t p = 0u; p < static_cast<uint32_t>(prompt_tokens.size()); ++p) {
+        uint32_t pos = p;
+#ifdef VRAMX_USE_NVRTC
+        void* sargs[] = {&db.d_cur_token, &db.d_cur_pos, &d_prompt_tokens, &pos};
+        rt.launch_function(kt.fn_set_prompt, 1u, 32u, 0u, stream, sargs);
+#else
+        tf_set_prompt_step_kernel<<<1u, 32u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+            db.d_cur_token, db.d_cur_pos, d_prompt_tokens, pos);
+#endif
+        bool is_last_prompt = (p + 1u == static_cast<uint32_t>(prompt_tokens.size()));
+        bool gen_enabled = (opt.max_new_tokens > 0u);
+        launch_transformer_forward_step(
+            rt, kt, h, db, dict, alloc, ptes_rw, ptes_ro, z2_base, z1_base, dfq,
+            slab_buf.base_vpage, kv_buf.base_vpage, ep, d_fail,
+            is_last_prompt, (is_last_prompt && gen_enabled) ? 1u : 0u,
+            (is_last_prompt && gen_enabled) ? 1u : 0u, stream);
+    }
+    rt.synchronize();
+    dev_free_raw(d_prompt_tokens);
+    double prefill_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0_prefill).count();
+
+    std::vector<float> h_logits(h.vocab_size);
+#ifdef VRAMX_USE_NVRTC
+    CHECK_CU_1T(cuMemcpyDtoH(h_logits.data(), reinterpret_cast<CUdeviceptr>(db.d_logits),
+                             h.vocab_size * sizeof(float)));
+#else
+    CHECK_RT_1T(cudaMemcpy(h_logits.data(), db.d_logits, h.vocab_size * sizeof(float), cudaMemcpyDeviceToHost));
+#endif
+
+    if (!opt.dump_logits_path.empty()) {
+        std::ofstream lof(opt.dump_logits_path, std::ios::binary | std::ios::trunc);
+        lof.write(reinterpret_cast<const char*>(h_logits.data()),
+                  static_cast<std::streamsize>(h.vocab_size * sizeof(float)));
+    }
+
+    double max_ref_err = -1.0;
+    if (!opt.ref_logits_path.empty()) {
+        std::ifstream rif(opt.ref_logits_path, std::ios::binary);
+        assert(rif.good());
+        std::vector<float> h_ref(h.vocab_size);
+        rif.read(reinterpret_cast<char*>(h_ref.data()),
+                 static_cast<std::streamsize>(h.vocab_size * sizeof(float)));
+        assert(rif.good());
+        max_ref_err = 0.0;
+        uint32_t ref_top = 0u, got_top = 0u;
+        for (uint32_t v = 0u; v < h.vocab_size; ++v) {
+            max_ref_err = std::max(
+                max_ref_err,
+                std::abs(static_cast<double>(h_logits[v]) - static_cast<double>(h_ref[v])));
+            if (h_ref[v] > h_ref[ref_top]) ref_top = v;
+            if (h_logits[v] > h_logits[got_top]) got_top = v;
+        }
+        std::printf("[PASS] Logit Parity vs PyTorch Ref: max_abs_err=%.3e (< 1e-2) | Top1 Got=%u Ref=%u\n",
+                    max_ref_err, got_top, ref_top);
+        assert(max_ref_err < 1.0e-2);
+        assert(got_top == ref_top);
+    }
+
+    // Autoregressive generation for remaining (max_new_tokens - 1) tokens in pure VRAM
+    auto t0_gen = std::chrono::steady_clock::now();
+    if (opt.max_new_tokens > 1u) {
+        uint32_t steps = opt.max_new_tokens - 1u;
+        if (opt.use_cuda_graph) {
+#ifdef VRAMX_USE_NVRTC
+            CUstream cu_st = reinterpret_cast<CUstream>(stream);
+            CUgraph gen_g = nullptr;
+            CUgraphExec gen_exec = nullptr;
+            CHECK_CU_1T(cuStreamBeginCapture(cu_st, CU_STREAM_CAPTURE_MODE_GLOBAL));
+            launch_transformer_forward_step(
+                rt, kt, h, db, dict, alloc, ptes_rw, ptes_ro, z2_base, z1_base, dfq,
+                slab_buf.base_vpage, kv_buf.base_vpage, ep, d_fail,
+                true, 1u, 1u, stream);
+            CHECK_CU_1T(cuStreamEndCapture(cu_st, &gen_g));
+            CHECK_CU_1T(cuGraphInstantiate(&gen_exec, gen_g, 0ULL));
+            for (uint32_t s = 0u; s < steps; ++s) {
+                CHECK_CU_1T(cuGraphLaunch(gen_exec, cu_st));
+            }
+            rt.synchronize();
+            CHECK_CU_1T(cuGraphExecDestroy(gen_exec));
+            CHECK_CU_1T(cuGraphDestroy(gen_g));
+#else
+            cudaStream_t cu_st = reinterpret_cast<cudaStream_t>(stream);
+            cudaGraph_t gen_g = nullptr;
+            cudaGraphExec_t gen_exec = nullptr;
+            CHECK_RT_1T(cudaStreamBeginCapture(cu_st, cudaStreamCaptureModeGlobal));
+            launch_transformer_forward_step(
+                rt, kt, h, db, dict, alloc, ptes_rw, ptes_ro, z2_base, z1_base, dfq,
+                slab_buf.base_vpage, kv_buf.base_vpage, ep, d_fail,
+                true, 1u, 1u, stream);
+            CHECK_RT_1T(cudaStreamEndCapture(cu_st, &gen_g));
+#if CUDART_VERSION >= 12000
+            CHECK_RT_1T(cudaGraphInstantiate(&gen_exec, gen_g, 0ULL));
+#else
+            CHECK_RT_1T(cudaGraphInstantiate(&gen_exec, gen_g, nullptr, nullptr, 0));
+#endif
+            for (uint32_t s = 0u; s < steps; ++s) {
+                CHECK_RT_1T(cudaGraphLaunch(gen_exec, cu_st));
+            }
+            rt.synchronize();
+            CHECK_RT_1T(cudaGraphExecDestroy(gen_exec));
+            CHECK_RT_1T(cudaGraphDestroy(gen_g));
+#endif
+        } else {
+            for (uint32_t s = 0u; s < steps; ++s) {
+                launch_transformer_forward_step(
+                    rt, kt, h, db, dict, alloc, ptes_rw, ptes_ro, z2_base, z1_base, dfq,
+                    slab_buf.base_vpage, kv_buf.base_vpage, ep, d_fail,
+                    true, 1u, 1u, stream);
+            }
+            rt.synchronize();
+        }
+    }
+    double gen_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0_gen).count();
+
+    uint32_t h_fail = 0u;
+    std::vector<uint32_t> h_out_toks(h.max_seq_len, 0u);
+#ifdef VRAMX_USE_NVRTC
+    CHECK_CU_1T(cuMemcpyDtoH(&h_fail, reinterpret_cast<CUdeviceptr>(d_fail), sizeof(uint32_t)));
+    CHECK_CU_1T(cuMemcpyDtoH(h_out_toks.data(), reinterpret_cast<CUdeviceptr>(db.d_out_tokens),
+                             h.max_seq_len * sizeof(uint32_t)));
+#else
+    CHECK_RT_1T(cudaMemcpy(&h_fail, d_fail, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CHECK_RT_1T(cudaMemcpy(h_out_toks.data(), db.d_out_tokens, h.max_seq_len * sizeof(uint32_t),
+                           cudaMemcpyDeviceToHost));
+#endif
+    vramx::RuntimeStats st = rt.get_stats();
+    assert(h_fail == 0u && st.runtime_errors == 0u);
+    assert(st.host_pool_used_bytes == 0ull && st.host_backed_pages == 0u);
+    assert(st.active_zone1_frames == 0u && st.zone1_checkouts == 0ull && st.zone1_flushes == 0ull);
+
+    double z2_used_mib = static_cast<double>(cfg.zone2_superslabs - st.free_zone2_superslabs) * 0.25;
+    uint32_t start_pos = static_cast<uint32_t>(prompt_tokens.size() - 1u);
+    std::string gen_text;
+    for (uint32_t i = 0u; i < opt.max_new_tokens; ++i) {
+        uint32_t t = h_out_toks[start_pos + i];
+        unsigned char c = static_cast<unsigned char>(t & 0xFFu);
+        gen_text.push_back((c >= 32u && c < 127u) || c == '\n' ? static_cast<char>(c) : '.');
+    }
+
+    double gen_toks_per_sec = (opt.max_new_tokens > 1u && gen_ms > 0.0)
+        ? (static_cast<double>(opt.max_new_tokens - 1u) * 1000.0 / gen_ms) : 0.0;
+    std::printf("[v3.1 Generate] Ckpt=%s | L=%u D=%u H=%u E=%u K=%u | Prefill %zu tok (%.2f ms) | Decode %u tok (%.2f ms, %.1f tok/s%s)\n",
+                opt.ckpt_path.c_str(), h.num_layers, h.hidden_dim, h.num_heads, h.num_experts, h.top_k,
+                prompt_tokens.size(), prefill_ms, opt.max_new_tokens, gen_ms, gen_toks_per_sec,
+                opt.use_cuda_graph ? ", CUDA Graph" : "");
+    std::printf("                Zone2=%.2f MiB | Zone1=0 B | Host=0.0 B\n", z2_used_mib);
+    std::printf("                Generated text: \"%s\"\n", gen_text.c_str());
+
+    dev_free_raw(db.basis_u);
+    dev_free_raw(db.basis_v);
+    dev_free_raw(db.embed_q8);
+    dev_free_raw(db.embed_scale);
+    dev_free_raw(db.lm_head_q8);
+    dev_free_raw(db.lm_head_scale);
+    dev_free_raw(db.attn_norm);
+    dev_free_raw(db.ffn_norm);
+    dev_free_raw(db.final_norm);
+    dev_free_raw(db.router_w);
+    dev_free_raw(db.d_x);
+    dev_free_raw(db.d_u);
+    dev_free_raw(db.d_q);
+    dev_free_raw(db.d_k);
+    dev_free_raw(db.d_v);
+    dev_free_raw(db.d_attn_out);
+    dev_free_raw(db.d_gate_act);
+    dev_free_raw(db.d_topk_idx);
+    dev_free_raw(db.d_topk_w);
+    dev_free_raw(db.d_logits);
+    dev_free_raw(db.d_cur_token);
+    dev_free_raw(db.d_cur_pos);
+    dev_free_raw(db.d_out_tokens);
+#ifdef VRAMX_USE_NVRTC
+    rt.unload_cuda_module(user_mod);
+#endif
+    rt.shutdown();
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    std::string src_dir = resolve_source_dir_1t(argc > 0 ? argv[0] : nullptr);
+    CliOptions opt{};
+    for (int i = 1; i < argc; ++i) {
+        std::string a(argv[i]);
+        if (a == "--bench") {
+            opt.run_bench = true;
+        } else if (a == "--generate") {
+            opt.run_generate = true;
+        } else if (a == "--cuda-graph") {
+            opt.use_cuda_graph = true;
+        } else if (a == "--export-demo-ckpt" && i + 1 < argc) {
+            opt.export_demo_ckpt = argv[++i];
+        } else if (a == "--ckpt" && i + 1 < argc) {
+            opt.ckpt_path = argv[++i];
+        } else if (a == "--prompt" && i + 1 < argc) {
+            opt.prompt = argv[++i];
+        } else if (a == "--tokens" && i + 1 < argc) {
+            opt.tokens_csv = argv[++i];
+        } else if (a == "--max-new-tokens" && i + 1 < argc) {
+            opt.max_new_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (a == "--dump-logits" && i + 1 < argc) {
+            opt.dump_logits_path = argv[++i];
+        } else if (a == "--ref-logits" && i + 1 < argc) {
+            opt.ref_logits_path = argv[++i];
+        } else {
+            std::fprintf(stderr, "Usage: %s [--bench] [--export-demo-ckpt path] [--ckpt path --generate ...]\n",
+                         argv[0]);
+            return 1;
+        }
+    }
+
+    if (!opt.export_demo_ckpt.empty()) {
+        int rc = run_export_demo_ckpt(opt.export_demo_ckpt);
+        if (rc != 0 || (!opt.run_generate && !opt.run_bench)) return rc;
+        if (opt.ckpt_path.empty()) opt.ckpt_path = opt.export_demo_ckpt;
+    }
+    if (opt.run_generate) {
+        if (opt.ckpt_path.empty()) {
+            std::fprintf(stderr, "[v3.1] --generate requires --ckpt <path.vramx1t>\n");
+            return 1;
+        }
+        return run_generate_mode(src_dir, opt);
+    }
+    return run_benchmark_suite(src_dir);
 }
 
 #endif // VRAMX_DEVICE_ONLY

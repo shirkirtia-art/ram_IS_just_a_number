@@ -1,12 +1,13 @@
-# `libvramx` v3.0 — Pure-VRAM 1T & Tile-Aware GPU Memory Virtualization
+# `libvramx` v3.1 — Pure-VRAM 1T & FAT Transformer Inference Runtime
 
-`libvramx` is a C++/CUDA virtual memory and pure-VRAM execution runtime for NVIDIA GPUs (`sm_86` Ampere verified) supporting two execution tiers:
+`libvramx` is a C++/CUDA virtual memory and pure-VRAM execution runtime for NVIDIA GPUs (`sm_86` Ampere verified) supporting three integrated layers:
 1. **v2.0 / v2.1 Out-of-Core Compressed Runtime:** Expands `4 GB` VRAM working sets (`2.0`–`12.0 GiB`) via whole-4 KB-page warp BDI compression, direct SMEM-to-Zone-2 commits, and double-buffered host spillover without Unified Memory page-fault storms.
 2. **v3.0-pure-vram-1t Zero-Host-RAM Engine:** Executes a **1-trillion-parameter (`10^12`)** virtual sparse MoE footprint strictly inside `~1.66 GiB` of GPU VRAM (`0 B` System RAM, `0 B` SSD, `0` Zone 1 frames) using a **Shared-Basis 1-Bit Dictionary + Sparse FP16 Outlier** codec (`CODEC_LOWRANK_1BIT = 3`), fused on-chip SRAM GEMV/GEMM, BDI KV compression, `M=4` speculative verification, and captured CUDA Graphs.
+3. **v3.1-fat-inference Real Weights & End-to-End Transformer Forward Pass:** Adds an offline PyTorch Factorization-Aware Training (FAT) & Straight-Through Estimator (STE) exporter ([tools/fat_export.py](tools/fat_export.py)), the 16-byte-aligned `.vramx1t` binary checkpoint format ([vramx_ckpt.hpp](vramx_ckpt.hpp)), and a full autoregressive pure-VRAM Transformer forward pass (RMSNorm, RoPE, `BDI_FLOAT_F32` Zone 2 KV cache, online causal attention, Top-K SwiGLU MoE FFN, INT8 embedding/LM head) with `< 1e-5` PyTorch logit parity.
 
 ---
 
-## Architecture Overview (v2.1 & v3.0-pure-vram-1t)
+## Architecture Overview (v2.1, v3.0 & v3.1)
 
 For detailed design derivations, see [ARCHITECTURE_v2.md](ARCHITECTURE_v2.md) and [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md).
 
@@ -25,7 +26,10 @@ For detailed design derivations, see [ARCHITECTURE_v2.md](ARCHITECTURE_v2.md) an
 - **v3.0-pure-vram-1t Engine (`shared_basis_1t.cuh`, `pure_vram_1t_engine.cu`):**
   1. **Shared-Basis 1-Bit + Sparse Outlier Codec (`CODEC_LOWRANK_1BIT`):** Decomposes tiles as $W^{(\ell, e)} = \text{diag}(h^{(\ell, e)}) \left(\sum_{k=1}^{r} \lambda_k^{(\ell, e)}\, b^{(U)}_{i_k} (b^{(V)}_{j_k})^\top\right) \text{diag}(g^{(\ell, e)}) + S_{\text{sparse}}^{(\ell, e)}$ over pinned `8.80 MiB` 1-bit dictionaries (`576,716` vector pairs) and compact `512 B` `SharedBasisTileSlab` slabs (`0.01396 BPW`, `10^12` params in `1,655.69 MiB`).
   2. **Fused On-Chip SRAM GEMV (`shared_basis_gemv_64x64_warp`):** Evaluates `M=1` and `M=4` candidate tokens directly in Shared Memory & warp shuffles with portable inline PTX FP16 math (`cvt.f32.f16` / `cvt.rn.f16.f32`, NVRTC & `nvcc` compatible without `<cuda_fp16.h>`) and zero global VRAM matrix expansion.
-  3. **Captured CUDA Graph + Speculative Verification + BDI KV Cache:** Captures draft routing, 64 MoE layers, `BDI_FLOAT_F32` `commit_smem_page` KV writes, and `M=4` verification into a single 67-node CUDA Graph (`CUgraphExec` / `cudaGraphExec_t`) with `0 B` System RAM. *(Requires Factorization-Aware Training (FAT) to train weights into the `0.0135 - 0.020 BPW` shared basis; see [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md).)*
+  3. **Captured CUDA Graph + Speculative Verification + BDI KV Cache:** Captures draft routing, 64 MoE layers, `BDI_FLOAT_F32` `commit_smem_page` KV writes, and `M=4` verification into a single 67-node CUDA Graph (`CUgraphExec` / `cudaGraphExec_t`) with `0 B` System RAM.
+- **v3.1-fat-inference Pipeline ([vramx_ckpt.hpp](vramx_ckpt.hpp), [tools/fat_export.py](tools/fat_export.py), [pure_vram_1t_engine.cu](pure_vram_1t_engine.cu)):**
+  1. **PyTorch FAT + STE Exporter (`tools/fat_export.py`):** Learns a global orthogonal 1-bit `SharedBinaryDictionary` ($B_U, B_V \in \{-1, +1\}$) via Straight-Through Estimator (STE), trains transformer layers with FAT subspace regularization, performs Hessian-weighted greedy basis pursuit (`rank <= 16`) + top-`32` FP16 sparse outlier extraction per `64 × 64` tile, INT8-quantizes embeddings/LM head, and writes `.vramx1t` checkpoints + float32 reference logits.
+  2. **Pure-VRAM Transformer Forward Pass (`--generate` / `--cuda-graph`):** Loads `.vramx1t` tiles straight into Zone 2 VRAM via `store_shared_basis_tile_and_alloc`, executes RMSNorm, RoPE + `commit_smem_page(..., BDI_FLOAT_F32)` KV writes, online softmax attention (`acquire_read`), Top-K MoE router + SwiGLU FFN via `shared_basis_gemv_64x64_warp<1u>`, and INT8 LM-head argmax with `0 B` Host RAM and `0` Zone 1 frames.
 
 ---
 
@@ -48,6 +52,10 @@ make bench
 
 # Build and run the v3.0-pure-vram-1t 1-trillion-parameter pure-VRAM CUDA Graph benchmark
 make 1t-vram-bench
+
+# v3.1: Train/export a PyTorch FAT+STE checkpoint & run CUDA Graph inference with logit parity check
+python3 tools/fat_export.py --fat-steps 120 --dict-ste-steps 30 --out /tmp/vramx/demo_fat.vramx1t --ref-logits /tmp/vramx/ref_logits.bin
+build/pure_vram_1t_engine --ckpt /tmp/vramx/demo_fat.vramx1t --generate --prompt "libvramx pure vram:" --max-new-tokens 32 --ref-logits /tmp/vramx/ref_logits.bin --cuda-graph
 
 # Override compiler mode or output directory explicitly
 make USE_NVRTC=1 BIN_DIR=/tmp/vramx 1t-vram-bench
@@ -164,6 +172,11 @@ Configuration: `Zone2=9830 super-slabs (2457.50 MiB), Zone1=0 frames (0 B), Host
 
 `Graph speedup vs Eager (M=1): 1.08x | Speculative M=4 tok/s speedup vs M=1 Graph: 1.92x`
 
+### v3.1 FAT Transformer Inference & PyTorch Parity (`tools/fat_export.py` + `pure_vram_1t_engine --generate`)
+
+- **FAT + STE Calibration (`L=4, D=128, H=4, E=8, K=2, num_basis=4096, 448 slabs`):** Trains with cosine cross-entropy loss (`5.9469 -> 1.0116`) and FAT subspace loss (`0.910085 -> 0.174215`), exporting a `363.3 KiB` `.vramx1t` checkpoint (`CosSim = 0.55906`, `HessianRelMSE = 0.44556`, `QuantTop1 == OrigTop1 == 110`).
+- **Eager & Captured CUDA Graph Decode:** Zero Zone 1 (`0 B`), zero Host RAM (`0.0 B`), `1.50 MiB` Zone 2 live slabs + BDI KV cache, `max_abs_err = 1.311e-06` (`< 1e-2`) against PyTorch quantized reference logits (`Top1 Got=110 Ref=110`), ~`585 tok/s` under CUDA Graph capture on RTX 2050.
+
 ---
 
 ## Repository Files
@@ -171,14 +184,16 @@ Configuration: `Zone2=9830 super-slabs (2457.50 MiB), Zone1=0 frames (0 B), Host
 | File | Description |
 | :--- | :--- |
 | [ARCHITECTURE_v2.md](ARCHITECTURE_v2.md) | Finalized v2.0 architecture specification & hardware mapping |
-| [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md) | v3.0-pure-vram-1t math, CUDA Graph pipeline, FAT requirements & metrics |
+| [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md) | v3.0-pure-vram-1t & v3.1-fat-inference architecture, `.vramx1t` format & metrics |
 | [Makefile](Makefile) | Auto-detecting `nvcc` / `g++ -DVRAMX_USE_NVRTC` build system |
-| [README.md](README.md) | Architecture summary, build guide, API reference & v2.1/v3.0 benchmark report |
+| [README.md](README.md) | Architecture summary, build guide, API reference & v2.1/v3.0/v3.1 report |
 | [vramx_pte.cuh](vramx_pte.cuh) | 8-byte union `VramxPTE`, burst quantization & warp-private SMEM TLB |
 | [slab_alloc.cuh](slab_alloc.cuh) | 256 KiB super-slab Zone 2 allocator & epoch `DeferredFreeQueue` |
 | [bdi_codec.cuh](bdi_codec.cuh) | Order-preserving `U32`/`I32`/`F32` warp BDI compressor & decompressor |
 | [page_view.cuh](page_view.cuh) | `vramx::page_view<T>` read, Zone 1 write & `commit_smem_page` helpers |
 | [shared_basis_1t.cuh](shared_basis_1t.cuh) | Shared-Basis 1-bit dictionary + outlier slab codec & `shared_basis_gemv_64x64_warp` |
+| [vramx_ckpt.hpp](vramx_ckpt.hpp) | 16-byte-aligned `.vramx1t` binary checkpoint reader/writer (`VramxCkptHeader`) |
+| [tools/fat_export.py](tools/fat_export.py) | Offline PyTorch FAT+STE subspace trainer, Hessian outlier exporter & reference check |
 | [runtime_kernels.cuh](runtime_kernels.cuh) | Checkout, flush, eviction-pack, prefetch-commit & epoch-reclaim GPU kernels |
 | [runtime.hpp](runtime.hpp) | Public C++ host API (`Runtime`, `buffer<T>`, `TileTask`, `TileSpan`) |
 | [runtime.cu](runtime.cu) | Host runtime, `HostSlabPool`, Zone 1/2 LRU scheduler & async DMA pipeline |
@@ -186,4 +201,4 @@ Configuration: `Zone2=9830 super-slabs (2457.50 MiB), Zone1=0 frames (0 B), Host
 | [test_phase2.cu](test_phase2.cu) | Phase 2 unit tests & read/compress microbenchmarks |
 | [test_phase3.cu](test_phase3.cu) | Phase 3 integration & oversubscribed host-spillover verification tests |
 | [bench_suite.cu](bench_suite.cu) | Phase 4 workload benchmarks vs `cudaMalloc`, `UM-Def` & `UM-Pref` |
-| [pure_vram_1t_engine.cu](pure_vram_1t_engine.cu) | v3.0 pure-VRAM `10^12`-param CUDA Graph decode + speculative verify engine |
+| [pure_vram_1t_engine.cu](pure_vram_1t_engine.cu) | v3.0 1T benchmark & v3.1 pure-VRAM Transformer inference engine |

@@ -2,7 +2,9 @@
 
 // Portable fixed-width types across nvcc, clang-cuda, and NVRTC
 #if defined(__CUDACC_RTC__)
+typedef signed char int8_t;
 typedef unsigned char uint8_t;
+typedef signed short int16_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;

@@ -81,3 +81,31 @@ Packing a `10^12`-parameter model into `~0.0135 – 0.020 BPW` (`~1.61 GiB`) wit
 1. **Joint Subspace Optimization:** The global 1-bit binary dictionaries ($B_U, B_V$) are frozen or learned via Straight-Through Estimators (STE), while per-tile routing, spectral coefficients $\lambda_k^{(\ell, e)}$, and channel scales $(h, g)$ are optimized end-to-end against task loss / teacher KL divergence.
 2. **Hessian-Aware Sparse Outlier Selection ($S_{\text{sparse}}$):** Top-magnitude / Fisher-sensitive weights per `64 × 64` block (`<= 32` entries per slab) are retained explicitly in FP16 alongside the binary factor residual so critical attention/routing pathways remain lossless within the fixed `512 B` Zone 2 slab budget.
 3. **Speculative Draft Alignment:** Training a shared VRAM draft head concurrently with FAT keeps multi-token draft acceptance (`K = 4`) in the `~2.5x–3.5x` range, converting compressed Zone 2 bandwidth savings directly into single-user decode throughput.
+
+---
+
+## 6. v3.1-fat-inference: Binary Checkpoint, Offline FAT Pipeline & Transformer Engine
+
+### 6.1 Aligned `.vramx1t` Binary Checkpoint Format (`vramx_ckpt.hpp`)
+
+`vramx_ckpt.hpp` defines a 16-byte-aligned binary format (`VRAMX_CKPT_MAGIC = 0x56583154u`, `VRAMX_CKPT_VERSION = 1u`) starting with a 64-byte `VramxCkptHeader`:
+- Model dimensions & hyperparameters (`vocab_size`, `hidden_dim`, `ffn_dim`, `num_layers`, `num_heads`, `num_experts`, `top_k`, `num_basis`, `max_seq_len`, `rms_norm_eps`, `rope_theta`, `num_attn_slabs_per_layer`, `num_ffn_slabs_per_expert`, `total_slabs`).
+- Pinned `SharedBinaryDictionary` bit-vectors (`basis_u`, `basis_v` in `uint64_t`).
+- Row-wise symmetric INT8 + FP16-scale tables (`embed_q8` / `embed_scale`, `lm_head_q8` / `lm_head_scale`) plus FP16 normalization and router weights (`attn_norm`, `ffn_norm`, `final_norm`, `router_w`).
+- Flat array of `total_slabs` `512 B` `SharedBasisTileSlab` structures (four attention projections `Q, K, V, O` followed by `num_experts × {Gate, Up, Down}` per layer), loaded directly into Zone 2 VRAM via `tf_upload_slabs_kernel` -> `store_shared_basis_tile_and_alloc`.
+
+### 6.2 Offline PyTorch FAT & STE Calibration Exporter (`tools/fat_export.py`)
+
+`tools/fat_export.py` implements an RTX-2050-friendly PyTorch exporter (`FatMoETransformer`, `FatLinear`, byte-level UTF-8 `vocab_size = 256` tokenizer):
+1. Initializes orthogonal-QR-seeded 1-bit `SharedBinaryDictionary` banks (`B_U, B_V \in \{-1, +1\}^{64 \times K}`) and optionally refines them via Straight-Through Estimator (`--dict-ste-steps`).
+2. Trains with Factorization-Aware Training (`--fat-steps`): optimizes cross-entropy loss plus a subspace alignment regularizer projecting `64 × 64` blocks toward the shared 1-bit factor residual while collecting input activation diagonal Hessians (`diag(H) ≈ E[x^2]`).
+3. Decomposes every `64 × 64` projection tile via Hessian-weighted greedy basis pursuit (`r <= 16`) with `(h, g)` channel scales and top-`32` FP16 sparse outliers $S_{\text{sparse}}$, exporting `.vramx1t` and optional float32 reference logits (`--ref-logits`).
+
+### 6.3 Full Pure-VRAM Transformer Forward Pass (`pure_vram_1t_engine.cu`)
+
+Maintaining strict pure-VRAM isolation (`host_pool_bytes = 0`, `staging_bytes = 0`, `zone1_frames = 0`), `pure_vram_1t_engine` supports `--export-demo-ckpt`, `--ckpt ... --generate` (`--prompt` / `--tokens`, `--max-new-tokens`, `--dump-logits`, `--ref-logits`, `--cuda-graph`), and `--bench`:
+- `tf_embed_kernel`: INT8 + FP16-scale embedding lookup from device-side `d_cur_token`.
+- `tf_rmsnorm_kernel` & `tf_qkv_proj_kernel`: FP32 RMSNorm followed by Zone 2 `shared_basis_gemv_64x64_warp<1u>` QKV projections.
+- `tf_rope_and_kv_commit_kernel` & `tf_causal_attention_kernel`: Rotary Position Embeddings (`rope_theta`) written directly to per-layer Zone 2 `BDI_FLOAT_F32` KV pages via `page_view<float>::commit_smem_page`, read back across cached positions `0..pos` via `page_view<float>::acquire_read` with warp-online softmax.
+- `tf_linear_proj_add_kernel`, `tf_moe_router_kernel`, `tf_moe_gate_up_silu_kernel`, `tf_moe_down_add_kernel`: Residual attention output projection, softmax Top-K routing, and routed SwiGLU expert MLP directly from Zone 2 slabs.
+- `tf_lm_head_kernel` & `tf_argmax_advance_kernel`: Parallel warp dot-product LM-head logits, greedy next-token selection, and in-place device cursor advancement compatible with captured `CUgraphExec` / `cudaGraphExec_t` decode loops.
