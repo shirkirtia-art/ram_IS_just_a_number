@@ -145,6 +145,7 @@ struct Zone2SlabAllocator {
     GlobalSlabBitmap* unbound;     // Single bitmap of SLAB_UNBOUND super-slabs
     uint32_t* class_bind_lock;     // Per-class striped atomic gate (12 * 4 = 48 locks)
     AllocStats* stats;
+    int32_t* inject_fail_countdown; // Optional fault-injection counter (nullptr in normal execution)
 
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
     // Transition SLAB_DRAINING -> SLAB_UNBOUND after all used slots reach 0 and in_flight == 0
@@ -393,6 +394,11 @@ struct Zone2SlabAllocator {
     VRAMX_D uint32_t alloc_slab(uint32_t raw_bursts) {
         int cls = burst_to_size_class(raw_bursts);
         if (cls < 0) return VRAMX_ALLOC_FAIL;
+        if (inject_fail_countdown != nullptr) {
+            if (atomicSub(inject_fail_countdown, 1) <= 0) {
+                return VRAMX_ALLOC_FAIL;
+            }
+        }
 
         uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
         uint32_t salt = tid * 2654435761u;

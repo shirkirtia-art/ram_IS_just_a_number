@@ -75,6 +75,11 @@ struct EvictCommitOp {
     VramxPTE new_host_pte;
 };
 
+struct PteRestoreOp {
+    uint32_t vpage_id;
+    VramxPTE prior_pte;
+};
+
 } // namespace vramx
 
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
@@ -439,6 +444,22 @@ extern "C" __global__ void vramx_commit_evicted_ptes_kernel(
     vramx::VramxPTE old_pte = vramx::atomic_swap_pte(&pte_table[op.vpage_id], op.new_host_pte);
     if (df_queue != nullptr) {
         df_queue->push_if_vram_compressed(old_pte, epoch);
+    }
+}
+
+// Transactional rollback kernel: restores prior_pte and enqueues any uncommitted Zone 2 slab.
+extern "C" __global__ void vramx_restore_ptes_kernel(
+        const vramx::PteRestoreOp* ops,
+        uint32_t num_ops,
+        vramx::VramxPTE* pte_table,
+        vramx::DeferredFreeQueue* df_queue,
+        uint32_t epoch) {
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= num_ops) return;
+    vramx::PteRestoreOp op = ops[tid];
+    vramx::VramxPTE swapped = vramx::atomic_swap_pte(&pte_table[op.vpage_id], op.prior_pte);
+    if (df_queue != nullptr) {
+        df_queue->push_if_vram_compressed(swapped, epoch);
     }
 }
 

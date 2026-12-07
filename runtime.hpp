@@ -15,6 +15,49 @@ namespace vramx {
 
 class Runtime;
 
+enum class VramxStatus : int32_t {
+    OK = 0,
+    ERR_INVALID_ARG = 1,
+    ERR_OOM_VRAM = 2,
+    ERR_OOM_HOST = 3,
+    ERR_CUDA_DRIVER = 4,
+    ERR_KERNEL_LAUNCH = 5,
+    ERR_DMA_FAILED = 6,
+    ERR_PTE_STATE_CONFLICT = 7
+};
+
+inline const char* status_string(VramxStatus st) {
+    switch (st) {
+        case VramxStatus::OK:                     return "OK";
+        case VramxStatus::ERR_INVALID_ARG:        return "ERR_INVALID_ARG";
+        case VramxStatus::ERR_OOM_VRAM:           return "ERR_OOM_VRAM";
+        case VramxStatus::ERR_OOM_HOST:           return "ERR_OOM_HOST";
+        case VramxStatus::ERR_CUDA_DRIVER:        return "ERR_CUDA_DRIVER";
+        case VramxStatus::ERR_KERNEL_LAUNCH:      return "ERR_KERNEL_LAUNCH";
+        case VramxStatus::ERR_DMA_FAILED:         return "ERR_DMA_FAILED";
+        case VramxStatus::ERR_PTE_STATE_CONFLICT: return "ERR_PTE_STATE_CONFLICT";
+        default:                                  return "UNKNOWN";
+    }
+}
+
+struct DeviceCapabilities {
+    int device_id = 0;
+    std::string device_name;
+    size_t total_vram_bytes = 0ull;
+    size_t free_vram_bytes = 0ull;
+    int sm_major = 8;
+    int sm_minor = 6;
+    int arch = 86;
+    int max_smem_per_block = 49152;
+    int max_smem_per_block_optin = 49152;
+    int multiprocessor_count = 0;
+    int warp_size = 32;
+    int async_engine_count = 1;
+    int mem_clock_khz = 0;
+    int mem_bus_width_bits = 0;
+    double peak_vram_gbps = 0.0;
+};
+
 enum AccessMode : uint32_t {
     ACCESS_READ_ONLY         = 0u,
     ACCESS_READ_WRITE        = 1u,
@@ -75,9 +118,11 @@ struct TileTask {
 };
 
 struct RuntimeConfig {
+    static constexpr uint32_t kAutoZone1Frames = 0xFFFFFFFFu;
+
     uint32_t max_virtual_pages = 16777216u;               // 64 GiB virtual space (128 MiB PTE table)
-    uint32_t zone2_superslabs = 9830u;                    // ~2.4 GiB Zone 2 pool (256 KiB super-slabs)
-    uint32_t zone1_frames = 131072u;                      // 512 MiB Zone 1 scratchpad (4 KB frames)
+    uint32_t zone2_superslabs = 0u;                       // 0 = Auto (~70% of free VRAM, leaving headroom)
+    uint32_t zone1_frames = kAutoZone1Frames;             // kAutoZone1Frames = Auto (~4% free VRAM, clamped [64,512] MiB); 0 = disabled
     uint64_t host_pool_bytes = 1024ull * 1024ull * 1024ull; // 1 GiB pinned compressed host pool
     uint32_t staging_bytes = 8u * 1024u * 1024u;          // 8 MiB per H2D triple-buffered staging slot
     uint32_t evict_staging_bytes = 8u * 1024u * 1024u;    // 8 MiB per D2H triple-buffered staging slot
@@ -87,7 +132,10 @@ struct RuntimeConfig {
     uint32_t deferred_queue_capacity = 262144u;           // Deferred free entries per ping-pong queue
     std::string source_dir = ".";                         // Directory containing .cuh files (NVRTC)
     bool enable_native_fast_path = true;                  // Lazy Zone 1/2: use native VRAM when within budget
-    size_t native_headroom_margin_bytes = 256ull * 1024ull * 1024ull;
+    size_t native_headroom_margin_bytes = 0ull;           // 0 = Auto (max(256 MiB, 6% of total VRAM))
+    int device_id = 0;                                    // Target CUDA device index
+    int force_simulated_arch = 0;                         // 0 = live GPU arch; else e.g. 80/86/89/90 for sizing tests
+    size_t override_vram_budget_bytes = 0ull;             // 0 = live free VRAM; else simulated VRAM budget
 };
 
 struct RuntimeStats {
@@ -120,6 +168,9 @@ struct RuntimeStats {
     uint64_t pcie_h2d_ops = 0ull;
     uint64_t pcie_d2h_ops = 0ull;
     uint32_t async_engine_count = 0u;
+    uint64_t pte_state_conflicts = 0ull;
+    uint64_t pte_rollbacks = 0ull;
+    VramxStatus last_status = VramxStatus::OK;
 };
 
 class Runtime {
@@ -130,8 +181,15 @@ public:
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
 
+    static DeviceCapabilities query_device_capabilities(int device_id = 0);
+    static RuntimeConfig compute_auto_config(const RuntimeConfig& cfg, const DeviceCapabilities& caps);
+
     void init(const RuntimeConfig& cfg = RuntimeConfig{});
     void shutdown();
+
+    DeviceCapabilities device_capabilities() const;
+    RuntimeConfig resolved_config() const;
+    VramxStatus last_status() const;
 
     template <typename T>
     buffer<T> alloc_buffer(
@@ -172,14 +230,26 @@ public:
     }
 
     // Submit tile tasks partitioned into Zone 1 / Zone 2 bounded batches with
-    // double-buffered PCIe prefetch on copy_stream overlapped with compute_stream.
+    // triple-buffered PCIe prefetch on h2d_stream overlapped with compute_stream.
     void submit(const std::vector<TileTask>& tasks);
+    VramxStatus try_submit(const std::vector<TileTask>& tasks);
 
     // Compress and evict all unpinned Zone 1 frames back to Zone 2
     void flush_zone1();
+    VramxStatus try_flush_zone1();
 
     // Evict cold RES_VRAM_COMPRESSED pages from Zone 2 to pinned Host RAM
     void evict_cold_vram_to_host(uint32_t target_pages = 4096u);
+    VramxStatus try_evict_cold_vram_to_host(uint32_t target_pages = 4096u);
+
+    // Deterministic fault-injection hooks for rollback and hardening validation (< 0 clears)
+    void inject_fail_after_n_zone2_allocs(int32_t countdown);
+    void inject_fail_host_alloc(int32_t countdown);
+    void inject_fail_dma_op(int32_t countdown);
+    void clear_fault_injections();
+
+    // Opt-in dynamic shared memory configuration across sm_80/86/89/90
+    bool set_kernel_max_dynamic_smem(void* kernel_or_fn, uint32_t smem_bytes);
 
     // Reclaim all pending DeferredFreeQueue slabs up to current_epoch
     void reclaim_deferred();

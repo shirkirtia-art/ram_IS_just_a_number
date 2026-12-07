@@ -1121,6 +1121,379 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ------------------------------------------------------------------------
+    // Test 5: Hardware-Aware Auto-Config, Transactional PTE Rollback,
+    //         Fault Injection & Tight Concurrent Stress
+    // ------------------------------------------------------------------------
+    {
+        // (a) Multi-GPU / Multi-Arch DeviceCapabilities & Deterministic Auto-Config Scaling
+        vramx::DeviceCapabilities live_caps = vramx::Runtime::query_device_capabilities(0);
+        assert(live_caps.total_vram_bytes > 0ull);
+        assert(live_caps.free_vram_bytes > 0ull);
+        assert(live_caps.sm_major >= 7);
+        assert(live_caps.warp_size == 32);
+        assert(live_caps.async_engine_count >= 1);
+        assert(live_caps.max_smem_per_block >= 49152);
+        assert(live_caps.max_smem_per_block_optin >= live_caps.max_smem_per_block);
+        assert(live_caps.peak_vram_gbps > 0.0);
+
+        auto verify_sim_profile = [](uint64_t total_gb, int sim_arch,
+                                     size_t exp_z1_min_mb, size_t exp_z1_max_mb) {
+            vramx::DeviceCapabilities sc{};
+            sc.total_vram_bytes = total_gb << 30;
+            sc.free_vram_bytes = total_gb << 30;
+            sc.sm_major = sim_arch / 10;
+            sc.sm_minor = sim_arch % 10;
+            sc.arch = sim_arch;
+            vramx::RuntimeConfig base{};
+            base.override_vram_budget_bytes = total_gb << 30;
+            base.force_simulated_arch = sim_arch;
+            vramx::RuntimeConfig resolved = vramx::Runtime::compute_auto_config(base, sc);
+            size_t z1_mb = (static_cast<size_t>(resolved.zone1_frames) * vramx::VRAMX_PAGE_BYTES) >> 20;
+            size_t z2_mb = (static_cast<size_t>(resolved.zone2_superslabs) * vramx::VRAMX_SUPERSLAB_BYTES) >> 20;
+            size_t margin_mb = resolved.native_headroom_margin_bytes >> 20;
+            assert(z1_mb >= exp_z1_min_mb && z1_mb <= exp_z1_max_mb);
+            assert(z2_mb >= ((total_gb << 10) * 55ull) / 100ull);
+            assert(margin_mb >= 256ull);
+            return resolved;
+        };
+
+        vramx::RuntimeConfig c8  = verify_sim_profile(8ull,  80, 64ull,  512ull);
+        vramx::RuntimeConfig c24 = verify_sim_profile(24ull, 89, 512ull, 512ull);
+        vramx::RuntimeConfig c80 = verify_sim_profile(80ull, 90, 512ull, 512ull);
+        assert(c80.zone2_superslabs > c24.zone2_superslabs && c24.zone2_superslabs > c8.zone2_superslabs);
+
+        // Also test live Runtime init with force_simulated_arch=89 + 512 MiB simulated VRAM budget
+        {
+            vramx::RuntimeConfig sim_cfg{};
+            sim_cfg.enable_native_fast_path = false;
+            sim_cfg.max_virtual_pages = 262144u;
+            sim_cfg.host_pool_bytes = 64ull * 1024ull * 1024ull;
+            sim_cfg.staging_bytes = 4u * 1024u * 1024u;
+            sim_cfg.evict_staging_bytes = 4u * 1024u * 1024u;
+            sim_cfg.max_staging_pages = 1024u;
+            sim_cfg.force_simulated_arch = 89;
+            sim_cfg.override_vram_budget_bytes = 512ull * 1024ull * 1024ull;
+            sim_cfg.source_dir = src_dir;
+
+            vramx::Runtime rt_sim;
+            rt_sim.init(sim_cfg);
+            assert(rt_sim.device_capabilities().arch == 89);
+            assert(rt_sim.resolved_config().zone1_frames == 16384u); // Clamped 64 MiB floor
+            assert(rt_sim.resolved_config().native_headroom_margin_bytes == (256ULL << 20));
+#ifdef VRAMX_USE_NVRTC
+            void* sim_mod = rt_sim.compile_cuda_module(src_dir + "/test_phase3.cu");
+            void* fn_vr = rt_sim.get_kernel_function(sim_mod, "t1_verify_read_kernel");
+            assert(rt_sim.set_kernel_max_dynamic_smem(fn_vr, 49152u));
+            assert(!rt_sim.set_kernel_max_dynamic_smem(fn_vr, 1048576u));
+            rt_sim.unload_cuda_module(sim_mod);
+#else
+            assert(rt_sim.set_kernel_max_dynamic_smem(
+                reinterpret_cast<void*>(t1_verify_read_kernel), 49152u));
+            assert(!rt_sim.set_kernel_max_dynamic_smem(
+                reinterpret_cast<void*>(t1_verify_read_kernel), 1048576u));
+#endif
+            rt_sim.shutdown();
+        }
+        std::printf("[PASS] Test 5a (Multi-GPU AutoConfig): live=%s sm_%d%d VRAM=%.1f/%.1f MiB SMEM=%d/%d KB Peak=%.1f GB/s | sim 8G/24G/80G verified\n",
+                    live_caps.device_name.c_str(), live_caps.sm_major, live_caps.sm_minor,
+                    static_cast<double>(live_caps.free_vram_bytes) / (1024.0 * 1024.0),
+                    static_cast<double>(live_caps.total_vram_bytes) / (1024.0 * 1024.0),
+                    live_caps.max_smem_per_block / 1024, live_caps.max_smem_per_block_optin / 1024,
+                    live_caps.peak_vram_gbps);
+
+        // (b) & (c) Fault-Injection Transactional Rollback (Zone 2 OOM, HostSlabPool OOM, DMA Fault)
+        {
+            vramx::RuntimeConfig cfg;
+            cfg.enable_native_fast_path = false;
+            cfg.max_virtual_pages = 524288u;
+            cfg.zone2_superslabs = 256u;     // 64 MiB Zone 2 pool
+            cfg.zone1_frames = 4096u;        // 16 MiB Zone 1 scratchpad
+            cfg.host_pool_bytes = 256ull * 1024ull * 1024ull;
+            cfg.staging_bytes = 4u * 1024u * 1024u;
+            cfg.evict_staging_bytes = 4u * 1024u * 1024u;
+            cfg.max_staging_pages = 1024u;
+            cfg.source_dir = src_dir;
+
+            vramx::Runtime rt;
+            rt.init(cfg);
+#ifdef VRAMX_USE_NVRTC
+            void* user_mod = rt.compile_cuda_module(src_dir + "/test_phase3.cu");
+#endif
+            uint32_t* d_fail = alloc_fail_counter(rt);
+
+            auto write_buf = [&](const vramx::buffer<uint32_t>& buf, uint32_t pages) {
+                std::vector<vramx::TileTask> tasks;
+                for (uint32_t off = 0u; off < pages; off += 512u) {
+                    uint32_t cnt = std::min(512u, pages - off);
+                    tasks.push_back(vramx::TileTask{
+                        buf.buffer_id, off, cnt, vramx::ACCESS_WRITE_DISCARD,
+                        [=, &buf](vramx::Runtime& r, uint32_t, void* stream) {
+                            const vramx::VramxPTE* ptes = r.device_pte_table();
+                            uint8_t* z1 = r.device_zone1_base();
+                            uint32_t base_vp = buf.base_vpage, vo = off, pc = cnt;
+                            uint32_t* nat = r.buffer_native_ptr(buf);
+                            uint32_t* df = d_fail;
+                            uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                            void* args[] = {&ptes, &z1, &base_vp, &vo, &pc, &nat, &df};
+                            r.launch_kernel(user_mod, "t1_write_discard_kernel", blocks, 128u, 0u, stream, args);
+#else
+                            t1_write_discard_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                                ptes, z1, base_vp, vo, pc, nat, d_fail);
+#endif
+                        }
+                    });
+                }
+                return rt.try_submit(tasks);
+            };
+
+            auto verify_buf = [&](const vramx::buffer<uint32_t>& buf, uint32_t pages, uint32_t add_v) {
+                std::vector<vramx::TileTask> tasks;
+                for (uint32_t off = 0u; off < pages; off += 1024u) {
+                    uint32_t cnt = std::min(1024u, pages - off);
+                    tasks.push_back(vramx::TileTask{
+                        buf.buffer_id, off, cnt, vramx::ACCESS_READ_ONLY,
+                        [=, &buf](vramx::Runtime& r, uint32_t, void* stream) {
+                            const vramx::VramxPTE* ptes = r.device_pte_table();
+                            const uint8_t* z2 = r.device_zone2_base();
+                            const uint8_t* z1 = r.device_zone1_base();
+                            uint32_t base_vp = buf.base_vpage, vo = off, pc = cnt, av = add_v, ez = 0u;
+                            const uint32_t* nat = r.buffer_native_ptr(buf);
+                            uint32_t* df = d_fail;
+                            uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                            void* args[] = {&ptes, &z2, &z1, &base_vp, &vo, &pc, &av, &ez, &nat, &df};
+                            r.launch_kernel(user_mod, "t1_verify_read_kernel", blocks, 128u, 0u, stream, args);
+#else
+                            t1_verify_read_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                                ptes, z2, z1, base_vp, vo, pc, av, ez, nat, d_fail);
+#endif
+                        }
+                    });
+                }
+                return rt.try_submit(tasks);
+            };
+
+            // Test 5b: Zone 2 OOM mid-flush rolls back cleanly & keeps both committed + Zone 1 pages valid
+            vramx::buffer<uint32_t> buf_a = rt.alloc_buffer<uint32_t>(
+                1024u * vramx::VRAMX_PAGE_WORDS, vramx::BDI_UNSIGNED_U32);
+            vramx::buffer<uint32_t> buf_b = rt.alloc_buffer<uint32_t>(
+                512u * vramx::VRAMX_PAGE_WORDS, vramx::BDI_UNSIGNED_U32);
+            assert(write_buf(buf_a, 1024u) == vramx::VramxStatus::OK);
+            assert(rt.try_flush_zone1() == vramx::VramxStatus::OK);
+
+            assert(write_buf(buf_b, 512u) == vramx::VramxStatus::OK);
+            rt.inject_fail_after_n_zone2_allocs(32);
+            vramx::VramxStatus z2_oom_st = rt.try_flush_zone1();
+            assert(z2_oom_st == vramx::VramxStatus::ERR_OOM_VRAM);
+            assert(rt.last_status() == vramx::VramxStatus::ERR_OOM_VRAM);
+            vramx::RuntimeStats st_rb1 = rt.get_stats();
+            assert(st_rb1.pte_rollbacks > 0ull);
+            assert(st_rb1.alloc_stats.double_free_errors == 0u);
+            assert(st_rb1.alloc_stats.invalid_state_errors == 0u);
+
+            rt.clear_fault_injections();
+            assert(verify_buf(buf_a, 1024u, 0u) == vramx::VramxStatus::OK);
+            assert(verify_buf(buf_b, 512u, 0u) == vramx::VramxStatus::OK);
+            assert(rt.try_flush_zone1() == vramx::VramxStatus::OK);
+            assert(verify_buf(buf_b, 512u, 0u) == vramx::VramxStatus::OK);
+
+            // Test 5c: HostSlabPool OOM + DMA fault during eviction roll back uncommitted evictions
+            vramx::buffer<uint32_t> buf_c = rt.alloc_buffer<uint32_t>(
+                8192u * vramx::VRAMX_PAGE_WORDS, vramx::BDI_UNSIGNED_U32);
+            assert(write_buf(buf_c, 8192u) == vramx::VramxStatus::OK);
+            assert(rt.try_flush_zone1() == vramx::VramxStatus::OK);
+
+            uint64_t host_used_before = rt.get_stats().host_pool_used_bytes;
+            rt.inject_fail_host_alloc(16);
+            vramx::VramxStatus host_oom_st = rt.try_evict_cold_vram_to_host(256u);
+            assert(host_oom_st == vramx::VramxStatus::ERR_OOM_HOST);
+            assert(rt.get_stats().host_pool_used_bytes == host_used_before);
+
+            rt.clear_fault_injections();
+            rt.inject_fail_dma_op(0);
+            vramx::VramxStatus dma_st = rt.try_evict_cold_vram_to_host(256u);
+            assert(dma_st == vramx::VramxStatus::ERR_DMA_FAILED);
+            assert(rt.get_stats().host_pool_used_bytes == host_used_before);
+
+            assert(verify_buf(buf_a, 1024u, 0u) == vramx::VramxStatus::OK);
+            assert(verify_buf(buf_b, 512u, 0u) == vramx::VramxStatus::OK);
+            assert(verify_buf(buf_c, 8192u, 0u) == vramx::VramxStatus::OK);
+
+            rt.clear_fault_injections();
+            assert(rt.try_evict_cold_vram_to_host(1024u) == vramx::VramxStatus::OK);
+            assert(rt.get_stats().host_backed_pages > 0u);
+            assert(verify_buf(buf_a, 1024u, 0u) == vramx::VramxStatus::OK);
+            assert(verify_buf(buf_c, 8192u, 0u) == vramx::VramxStatus::OK);
+
+            vramx::RuntimeStats st_end = rt.get_stats();
+            uint32_t h_fail = read_and_free_fail_counter(d_fail);
+            assert(h_fail == 0u);
+            assert(st_end.runtime_errors == 0u);
+            assert(st_end.alloc_stats.double_free_errors == 0u);
+            assert(st_end.alloc_stats.invalid_state_errors == 0u);
+            std::printf("[PASS] Test 5bc (Fault Injection): rollbacks=%lu, Z2 OOM + Host OOM + DMA fault recovered (0 bit diffs)\n",
+                        static_cast<unsigned long>(st_end.pte_rollbacks));
+
+#ifdef VRAMX_USE_NVRTC
+            rt.unload_cuda_module(user_mod);
+#endif
+            rt.shutdown();
+        }
+
+        // (d) Tight 48 MiB Zone 2 + 8 MiB Zone 1 Overlapping Reader/Writer/Eviction/Prefetch Stress
+        {
+            vramx::RuntimeConfig cfg;
+            cfg.enable_native_fast_path = false;
+            cfg.max_virtual_pages = 524288u;
+            cfg.zone2_superslabs = 192u;     // 48 MiB Zone 2 pool
+            cfg.zone1_frames = 2048u;        // 8 MiB Zone 1 scratchpad
+            cfg.host_pool_bytes = 512ull * 1024ull * 1024ull;
+            cfg.staging_bytes = 4u * 1024u * 1024u;
+            cfg.evict_staging_bytes = 4u * 1024u * 1024u;
+            cfg.max_staging_pages = 1024u;
+            cfg.source_dir = src_dir;
+
+            vramx::Runtime rt;
+            rt.init(cfg);
+#ifdef VRAMX_USE_NVRTC
+            void* user_mod = rt.compile_cuda_module(src_dir + "/test_phase3.cu");
+#endif
+            uint32_t* d_fail = alloc_fail_counter(rt);
+
+            const uint32_t pages = 24576u; // 96 MiB per buffer -> 192 MiB total inside 48 MiB Zone 2
+            vramx::buffer<uint32_t> buf_rw = rt.alloc_buffer<uint32_t>(
+                static_cast<size_t>(pages) * vramx::VRAMX_PAGE_WORDS,
+                vramx::BDI_UNSIGNED_U32, vramx::CompressionHint::AUTO,
+                vramx::ExtentHint::EXTENT_64KB);
+            vramx::buffer<uint32_t> buf_ro = rt.alloc_buffer<uint32_t>(
+                static_cast<size_t>(pages) * vramx::VRAMX_PAGE_WORDS,
+                vramx::BDI_UNSIGNED_U32, vramx::CompressionHint::AUTO,
+                vramx::ExtentHint::EXTENT_256KB);
+
+            auto enqueue_write = [&](std::vector<vramx::TileTask>& t, const vramx::buffer<uint32_t>& b) {
+                for (uint32_t off = 0u; off < pages; off += 1024u) {
+                    uint32_t cnt = std::min(1024u, pages - off);
+                    t.push_back(vramx::TileTask{
+                        b.buffer_id, off, cnt, vramx::ACCESS_WRITE_DISCARD,
+                        [=, &b](vramx::Runtime& r, uint32_t, void* stream) {
+                            const vramx::VramxPTE* ptes = r.device_pte_table();
+                            uint8_t* z1 = r.device_zone1_base();
+                            uint32_t base_vp = b.base_vpage, vo = off, pc = cnt;
+                            uint32_t* nat = r.buffer_native_ptr(b);
+                            uint32_t* df = d_fail;
+                            uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                            void* args[] = {&ptes, &z1, &base_vp, &vo, &pc, &nat, &df};
+                            r.launch_kernel(user_mod, "t1_write_discard_kernel", blocks, 128u, 0u, stream, args);
+#else
+                            t1_write_discard_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                                ptes, z1, base_vp, vo, pc, nat, d_fail);
+#endif
+                        }
+                    });
+                }
+            };
+
+            std::vector<vramx::TileTask> init_tasks;
+            enqueue_write(init_tasks, buf_ro);
+            enqueue_write(init_tasks, buf_rw);
+            assert(rt.try_submit(init_tasks) == vramx::VramxStatus::OK);
+            assert(rt.try_flush_zone1() == vramx::VramxStatus::OK);
+
+            // Interleave RMW (+11) on buf_rw with read-verify on buf_ro in the SAME try_submit()
+            std::vector<vramx::TileTask> mixed_tasks;
+            for (uint32_t off = 0u; off < pages; off += 1024u) {
+                uint32_t cnt = std::min(1024u, pages - off);
+                mixed_tasks.push_back(vramx::TileTask{
+                    buf_rw.buffer_id, off, cnt, vramx::ACCESS_READ_WRITE,
+                    [=, &buf_rw](vramx::Runtime& r, uint32_t, void* stream) {
+                        const vramx::VramxPTE* ptes = r.device_pte_table();
+                        uint8_t* z1 = r.device_zone1_base();
+                        uint32_t base_vp = buf_rw.base_vpage, vo = off, pc = cnt, av = 11u;
+                        uint32_t* df = d_fail;
+                        uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                        void* args[] = {&ptes, &z1, &base_vp, &vo, &pc, &av, &df};
+                        r.launch_kernel(user_mod, "t1_atomic_add_kernel", blocks, 128u, 0u, stream, args);
+#else
+                        t1_atomic_add_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                            ptes, z1, base_vp, vo, pc, av, d_fail);
+#endif
+                    }
+                });
+                mixed_tasks.push_back(vramx::TileTask{
+                    buf_ro.buffer_id, off, cnt, vramx::ACCESS_READ_ONLY,
+                    [=, &buf_ro](vramx::Runtime& r, uint32_t, void* stream) {
+                        const vramx::VramxPTE* ptes = r.device_pte_table();
+                        const uint8_t* z2 = r.device_zone2_base();
+                        const uint8_t* z1 = r.device_zone1_base();
+                        uint32_t base_vp = buf_ro.base_vpage, vo = off, pc = cnt, av = 0u, ez = 0u;
+                        const uint32_t* nat = r.buffer_native_ptr(buf_ro);
+                        uint32_t* df = d_fail;
+                        uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                        void* args[] = {&ptes, &z2, &z1, &base_vp, &vo, &pc, &av, &ez, &nat, &df};
+                        r.launch_kernel(user_mod, "t1_verify_read_kernel", blocks, 128u, 0u, stream, args);
+#else
+                        t1_verify_read_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                            ptes, z2, z1, base_vp, vo, pc, av, ez, nat, d_fail);
+#endif
+                    }
+                });
+            }
+            assert(rt.try_submit(mixed_tasks) == vramx::VramxStatus::OK);
+            assert(rt.try_flush_zone1() == vramx::VramxStatus::OK);
+
+            std::vector<vramx::TileTask> ver_rw;
+            for (uint32_t off = 0u; off < pages; off += 1024u) {
+                uint32_t cnt = std::min(1024u, pages - off);
+                ver_rw.push_back(vramx::TileTask{
+                    buf_rw.buffer_id, off, cnt, vramx::ACCESS_READ_ONLY,
+                    [=, &buf_rw](vramx::Runtime& r, uint32_t, void* stream) {
+                        const vramx::VramxPTE* ptes = r.device_pte_table();
+                        const uint8_t* z2 = r.device_zone2_base();
+                        const uint8_t* z1 = r.device_zone1_base();
+                        uint32_t base_vp = buf_rw.base_vpage, vo = off, pc = cnt, av = 11u, ez = 0u;
+                        const uint32_t* nat = r.buffer_native_ptr(buf_rw);
+                        uint32_t* df = d_fail;
+                        uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                        void* args[] = {&ptes, &z2, &z1, &base_vp, &vo, &pc, &av, &ez, &nat, &df};
+                        r.launch_kernel(user_mod, "t1_verify_read_kernel", blocks, 128u, 0u, stream, args);
+#else
+                        t1_verify_read_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                            ptes, z2, z1, base_vp, vo, pc, av, ez, nat, d_fail);
+#endif
+                    }
+                });
+            }
+            assert(rt.try_submit(ver_rw) == vramx::VramxStatus::OK);
+
+            vramx::RuntimeStats st_stress = rt.get_stats();
+            uint32_t h_fail = read_and_free_fail_counter(d_fail);
+            assert(h_fail == 0u);
+            assert(st_stress.pte_state_conflicts == 0ull);
+            assert(st_stress.runtime_errors == 0u);
+            assert(st_stress.deferred_overflow_errors == 0u);
+            assert(st_stress.alloc_stats.double_free_errors == 0u);
+            assert(st_stress.alloc_stats.invalid_state_errors == 0u);
+            assert(st_stress.host_evictions > 0ull);
+            assert(st_stress.host_prefetches > 0ull);
+
+            std::printf("[PASS] Test 5d (48 MiB Z2 + 8 MiB Z1 Stress): conflicts=%lu, evict=%lu, prefetch=%lu (0 bit diffs)\n",
+                        static_cast<unsigned long>(st_stress.pte_state_conflicts),
+                        static_cast<unsigned long>(st_stress.host_evictions),
+                        static_cast<unsigned long>(st_stress.host_prefetches));
+
+#ifdef VRAMX_USE_NVRTC
+            rt.unload_cuda_module(user_mod);
+#endif
+            rt.shutdown();
+        }
+    }
+
     std::printf("\nALL PHASE 3 TESTS PASSED ON RTX 2050 (-arch=sm_86)\n");
     return 0;
 }

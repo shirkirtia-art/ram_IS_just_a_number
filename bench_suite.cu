@@ -872,7 +872,11 @@ struct BaselineEnv {
         const char* hdr_srcs[4] = {pte_src.c_str(), slab_src.c_str(), bdi_src.c_str(), pv_src.c_str()};
         nvrtcProgram prog{};
         CHECK_NVRTC_B(nvrtcCreateProgram(&prog, bench_src.c_str(), "bench_suite.cu", 4, hdr_srcs, hdr_names));
-        const char* opts[] = {"--gpu-architecture=sm_86", "--std=c++17", "-lineinfo", "-DVRAMX_DEVICE_ONLY"};
+        int cc_maj = 8, cc_min = 6;
+        cuDeviceGetAttribute(&cc_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
+        cuDeviceGetAttribute(&cc_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
+        std::string arch_opt = "--gpu-architecture=sm_" + std::to_string(cc_maj * 10 + cc_min);
+        const char* opts[] = {arch_opt.c_str(), "--std=c++17", "-lineinfo", "-DVRAMX_DEVICE_ONLY"};
         nvrtcResult rc = nvrtcCompileProgram(prog, 4, opts);
         if (rc != NVRTC_SUCCESS) {
             size_t lsz = 0;
@@ -933,7 +937,14 @@ struct BaselineEnv {
         void* p = nullptr;
         CHECK_RT_B(cudaMallocManaged(&p, bytes));
         if (advised) {
+#if CUDART_VERSION >= 13000
+            cudaMemLocation loc{};
+            loc.type = cudaMemLocationTypeDevice;
+            loc.id = 0;
+            CHECK_RT_B(cudaMemAdvise(p, bytes, cudaMemAdviseSetPreferredLocation, loc));
+#else
             CHECK_RT_B(cudaMemAdvise(p, bytes, cudaMemAdviseSetPreferredLocation, 0));
+#endif
         }
         return p;
 #endif
@@ -955,7 +966,14 @@ struct BaselineEnv {
         CHECK_CU_B(cuMemPrefetchAsync(reinterpret_cast<CUdeviceptr>(p), bytes, loc, 0u, s));
 #else
         cudaStream_t s = use_copy_stream ? copy_stream : compute_stream;
+#if CUDART_VERSION >= 13000
+        cudaMemLocation loc{};
+        loc.type = cudaMemLocationTypeDevice;
+        loc.id = 0;
+        CHECK_RT_B(cudaMemPrefetchAsync(p, bytes, loc, 0u, s));
+#else
         CHECK_RT_B(cudaMemPrefetchAsync(p, bytes, 0, s));
+#endif
 #endif
     }
 
@@ -1033,39 +1051,18 @@ static double elapsed_ms(std::chrono::steady_clock::time_point t0) {
 }
 
 static vramx::RuntimeConfig make_safe_rtx2050_config(const std::string& src_dir) {
-    size_t free_b = 0, total_b = 0;
-#ifdef VRAMX_USE_NVRTC
-    CUdevice dev{};
-    CUcontext ctx{};
-    cuInit(0);
-    cuDeviceGet(&dev, 0);
-    cuCtxCreate(&ctx, nullptr, 0, dev);
-    cuMemGetInfo(&free_b, &total_b);
-    cuCtxDestroy(ctx);
-#else
-    cudaMemGetInfo(&free_b, &total_b);
-#endif
-
+    vramx::DeviceCapabilities caps = vramx::Runtime::query_device_capabilities(0);
     vramx::RuntimeConfig cfg;
     cfg.max_virtual_pages = 8388608u; // 32 GiB virtual space -> 64 MiB PTE table
-    cfg.zone1_frames = 32768u;        // 128 MiB Zone 1 scratchpad
+    cfg.zone1_frames = vramx::RuntimeConfig::kAutoZone1Frames;
+    cfg.zone2_superslabs = 0u;
     cfg.host_pool_bytes = 6ULL << 30; // Capped at 6 GiB pinned host RAM (14 GB system safe)
     cfg.staging_bytes = 8u * 1024u * 1024u;
+    cfg.evict_staging_bytes = 8u * 1024u * 1024u;
     cfg.max_staging_pages = 2048u;
-    cfg.zone1_low_watermark = 8192u;
     cfg.deferred_queue_capacity = 262144u;
     cfg.source_dir = src_dir;
-
-    // Spec 1: Leave >= 384 MiB (>= 350 MiB) headroom for display compositing
-    const size_t headroom = 384ULL << 20;
-    const size_t fixed_rt = (static_cast<size_t>(cfg.max_virtual_pages) * 8ull) +
-                            (static_cast<size_t>(cfg.zone1_frames) * 4096ull) +
-                            (48ULL << 20); // staging + queues + bitmaps
-    size_t avail_z2 = (free_b > headroom + fixed_rt) ? (free_b - headroom - fixed_rt) : (256ULL << 20);
-    uint32_t max_z2_slabs = static_cast<uint32_t>(avail_z2 / (256ull * 1024ull + 272ull));
-    cfg.zone2_superslabs = std::min(9830u, max_z2_slabs);
-    cfg.zone2_low_superslab_watermark = std::max(32u, cfg.zone2_superslabs / 10u);
-    return cfg;
+    return vramx::Runtime::compute_auto_config(cfg, caps);
 }
 
 static uint64_t hash_vramx_buffer(
@@ -2190,6 +2187,14 @@ int main(int argc, char** argv) {
             incomp_virt_only = true;
         }
     }
+    vramx::DeviceCapabilities caps = vramx::Runtime::query_device_capabilities(0);
+    std::printf("[DeviceCapabilities] GPU=\"%s\" sm_%d%d | VRAM=%.1f/%.1f MiB | SMs=%d Warp=%d Engines=%d | SMEM=%d/%d KB | PeakVRAM=%.1f GB/s\n",
+                caps.device_name.c_str(), caps.sm_major, caps.sm_minor,
+                static_cast<double>(caps.free_vram_bytes) / (1024.0 * 1024.0),
+                static_cast<double>(caps.total_vram_bytes) / (1024.0 * 1024.0),
+                caps.multiprocessor_count, caps.warp_size, caps.async_engine_count,
+                caps.max_smem_per_block / 1024, caps.max_smem_per_block_optin / 1024,
+                caps.peak_vram_gbps);
     vramx::RuntimeConfig probe_cfg = make_safe_rtx2050_config(src_dir);
     std::printf("[Phase 4 Config] NativeFastPath=%s, Zone2=%u slabs (%.1f MiB), Zone1=%u frames (%.1f MiB), PTE=%u pages (%.1f MiB), HostCap=%.1f GiB\n",
                 incomp_virt_only ? "DISABLED (forced virtualized check)" : "ENABLED",

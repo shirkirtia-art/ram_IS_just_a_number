@@ -40,9 +40,11 @@ ifeq ($(USE_NVRTC),1)
 	/usr/lib/x86_64-linux-gnu/libnvrtc.so*))))
   NVRTC_SO := $(notdir $(firstword $(wildcard $(CUDA_LIB_DIR)/libnvrtc.so $(CUDA_LIB_DIR)/libnvrtc.so.*)))
   NVRTC_FLAG := $(if $(filter libnvrtc.so,$(NVRTC_SO)),-lnvrtc,-l:$(NVRTC_SO))
+  CUDA_STUB_DIR := $(firstword $(wildcard $(CUDA_LIB_DIR)/stubs /usr/local/cuda/lib64/stubs))
+  CUDA_STUB_FLAG := $(if $(CUDA_STUB_DIR),-L$(CUDA_STUB_DIR),)
 
   CXXFLAGS ?= -O2 -std=c++17 -Wall -Wextra -DVRAMX_USE_NVRTC -DVRAMX_SRC_DIR=\"$(SRC_DIR)\" -I$(CUDA_INC_DIR) -I$(SRC_DIR)
-  LDFLAGS ?= -L$(CUDA_LIB_DIR) -Wl,-rpath,$(CUDA_LIB_DIR) $(NVRTC_FLAG) -lcuda -ldl
+  LDFLAGS ?= -L$(CUDA_LIB_DIR) $(CUDA_STUB_FLAG) -Wl,-rpath,$(CUDA_LIB_DIR) $(NVRTC_FLAG) -lcuda -ldl
   COMPILE_ONE = $(CXX) $(CXXFLAGS) -x c++ $(1) -x none $(LDFLAGS) -o $@
   COMPILE_TWO = $(CXX) $(CXXFLAGS) -x c++ $(1) -x c++ $(2) -x none $(LDFLAGS) -o $@
 else

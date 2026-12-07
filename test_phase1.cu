@@ -554,8 +554,9 @@ struct DeviceRuntime {
         nvrtcProgram prog{};
         CHECK_NVRTC(nvrtcCreateProgram(
             &prog, test_src.c_str(), "test_phase1.cu", 2, hdr_srcs, hdr_names));
+        std::string arch_opt = "--gpu-architecture=sm_" + std::to_string(cc_maj * 10 + cc_min);
         const char* opts[] = {
-            "--gpu-architecture=sm_86",
+            arch_opt.c_str(),
             "--std=c++17",
             "-DVRAMX_DEVICE_ONLY"
         };

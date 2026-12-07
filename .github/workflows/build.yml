@@ -1,0 +1,42 @@
+name: CUDA Build & Portability CI
+
+on:
+  push:
+    branches: [ main, "feat/**" ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  build-nvcc-and-nvrtc:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.6 (nvcc + nvrtc + cudart)
+        uses: Jimver/cuda-toolkit@v0.2.26
+        with:
+          cuda: "12.6.0"
+          sub-packages: '["nvcc", "nvrtc", "cudart", "cuda-driver-dev"]'
+
+      - name: Inspect toolchain
+        run: |
+          nvcc --version
+          g++ --version
+          make info USE_NVRTC=0 CUDA_ARCH=sm_86
+          make info USE_NVRTC=1
+
+      - name: Build NVRTC path (USE_NVRTC=1, -Wall -Wextra)
+        run: |
+          make USE_NVRTC=1 BIN_DIR=./build_nvrtc clean all
+
+      - name: Build nvcc paths across sm_80, sm_86, sm_89 (USE_NVRTC=0, -Wall -Wextra)
+        run: |
+          for arch in sm_80 sm_86 sm_89; do
+            echo "=== Building USE_NVRTC=0 CUDA_ARCH=${arch} ==="
+            make USE_NVRTC=0 CUDA_ARCH="${arch}" BIN_DIR="./build_${arch}" clean all
+          done
+
+      - name: Validate Python tooling syntax
+        run: |
+          python3 -m py_compile tools/calibrate_and_verify.py tools/fat_export.py
