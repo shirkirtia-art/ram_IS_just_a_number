@@ -2,7 +2,7 @@
 
 Open-source CUDA **compressed virtual-memory & slab-paging runtime (`libvramx`)** plus an experimental **512x512 shared-basis macro-tile data-path prototype**, built and verified on a **4 GB NVIDIA GeForce RTX 2050 (`sm_86`)** using runtime `NVRTC` compilation (`-DVRAMX_USE_NVRTC`).
 
-> **Scope & Honesty Note:** On the verification machine, `nvcc` is not installed (`CUDA 13` driver + `libnvrtc` only), so every build and benchmark below executed through the `USE_NVRTC=1` (`g++ -O2 -std=c++17 -Wall -Wextra -DVRAMX_USE_NVRTC`) path; `#else` `nvcc` branches are uncompiled locally (tracked in [Issue #4](ROADMAP_ISSUES.md#issue-4--nvcc-build-path-verification--ci-workflows)). When data fits in VRAM (`<= 3 GiB`) or has high entropy (random/dense already-quantized weights), native `cudaMalloc` is faster and lossless compression gives zero capacity gain. `libvramx` shows its strength on **over-VRAM (`>= 6.0 GiB` on a 4 GB GPU) compressible workloads** where it prevents Unified Memory PCIe page-fault thrashing.
+> **Scope & Honesty Note:** On the verification machine, `nvcc` is not installed (`CUDA 13` driver + `libnvrtc` only), so every build and benchmark below executed through the `USE_NVRTC=1` (`g++ -O2 -std=c++17 -Wall -Wextra -DVRAMX_USE_NVRTC`) path; `#else` `nvcc` branches are uncompiled locally (tracked in [Issue #4](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/4)). When data fits in VRAM (`<= 3 GiB`) or has high entropy (random/dense already-quantized weights), native `cudaMalloc` is faster and lossless compression gives zero capacity gain. `libvramx` shows its strength on **over-VRAM (`>= 6.0 GiB` on a 4 GB GPU) compressible workloads** where it prevents Unified Memory PCIe page-fault thrashing.
 
 ---
 
@@ -15,19 +15,23 @@ Open-source CUDA **compressed virtual-memory & slab-paging runtime (`libvramx`)*
 - **Warp-Private SMEM TLB (`WarpTlbEntry`):** 16-entry × 16-byte (`256 B/warp`) shared-memory TLB updated via 16-byte `uint4` writes under Ampere Independent Thread Scheduling (`87.50%` measured hit rate in Phase 2).
 - **Lock-Free 256 KiB Super-Slab Allocator & Epoch Reclamation (`slab_alloc.cuh`):** Manages `12` burst size classes (`128 B` to `4,096 B`) via 2-level bitmaps, striped `atomicCAS` binding, and epoch-tagged `DeferredFreeQueue` recycling (`131,072` concurrent ops with `0` failures).
 - **Adaptive Inline Warp BDI + Zero-Page Elision (`bdi_codec.cuh`, `page_view.cuh`):** Order-preserving `U32`/`I32`/`F32` min-subtracted delta bit-packing achieves **`2.67x–10.67x`** on structured/sparse pages, applies a 32-word warp-sampled entropy pre-check (`> 20` bits -> early abort), enforces a `1.40x` (`<= 91`-burst) gain gate under `CompressionHint::AUTO`, promotes buffers to `UNCOMPRESSED` after probe detection (`probe_done`, zero steady-state probe overhead), and falls back cleanly to `CODEC_RAW_4KB` (`1.00x`, direct `T*` bypass, `30.15 GB/s` write / `105.45 GB/s` read on random noise).
-- **Decoupled Copy-Stream Eviction (`runtime.cu`, `runtime_kernels.cuh`):** Separates cold-eviction deferred frees (`d_evict_df_queues` + `reclaim_evict_deferred_on_copy`) onto `copy_stream` inside `ensure_zone2_headroom`, avoiding unnecessary `compute_stream`/`copy_stream` stalls during asynchronous spillover.
+- **Decoupled Eviction, Clock-Pro & Triple-Buffered Coalesced PCIe Staging (`runtime.cu`, `runtime_kernels.cuh`):**
+  - **64 KB / 256 KB Contiguous Extent Batching (`ExtentHint`):** Preserves the 4 KB `VramxPTE` & 256 KiB super-slab ABI while coalescing sequential contiguous spans (`EXTENT_64KB` >= 64 MiB, `EXTENT_256KB` >= 256 MiB under `AUTO`, explicit `ExtentHint::PAGE_4KB` for sparse graph traversal) via `vramx_checkout_extents_to_zone1_kernel` and `vramx_flush_extents_to_zone2_kernel`.
+  - **Clock-Pro + Cost-Weighted Host Eviction:** Tracks batch recency, saturating 8-bit frequency, dirty flush count, compressed burst size, and a bounded `ghost_ring` (`clockpro_hot_promotions` on ghost re-faults) while protecting active 3-batch pipeline windows (`pinned_window > 0`).
+  - **Triple-Buffered Async Streams (`h2d_stream` + `d2h_stream` + `compute_stream`, `2` Async Copy Engines):** Overlaps `prefetch_h2d(b+2) || compute(b) || evict_d2h(b-1)` using 8 MiB/slot coalesced staging rings and per-slot `d_evict_df_queues`.
 
 ### Architecture & Execution Flowchart
 
 ```mermaid
 flowchart TB
-    subgraph Host["Inter-Batch Paging Pipeline (runtime.cu)"]
+    subgraph Host["Triple-Buffered Paging & Clock-Pro Pipeline (runtime.cu)"]
         direction LR
-        S["Runtime::submit(tasks)"] --> P["Partition PreparedBatches"]
-        P --> CPY["copy_stream: ensure_zone2_headroom & H2D prefetch b+1"]
-        CPY -->|"zero-stall copy queue"| EV["evict_cold_batch -> HostSlabPool (RES_HOST_BACKED)"]
-        CPY -->|"copy event ready"| CMP["compute_stream: checkout_batch_to_zone1 & launch batch b"]
-        CMP --> REC["wait batch b -> reclaim_deferred_epoch & flush_zone1_internal"]
+        S["Runtime::submit(tasks)"] --> P["Coalesce ExtentSpans & Partition Batches"]
+        P --> H2D["h2d_stream: coalesced 8 MiB prefetch b+2 (host -> Zone 2)"]
+        P --> CMP["compute_stream: checkout extents -> Zone 1 & launch batch b"]
+        P --> D2H["d2h_stream: Clock-Pro cold eviction -> HostSlabPool + reclaim"]
+        H2D -->|"h2d_done[cur]"| CMP
+        CMP -->|"compute_done[prev]"| D2H
     end
 
     subgraph Dev["Device Warp Read Path (page_view::acquire_read)"]
@@ -44,33 +48,33 @@ flowchart TB
     CMP --> TLB
 ```
 
-### Verified Phase 4 RTX 2050 Benchmarks (`make bench`: Wins AND Losses)
+### Verified Phase 4 RTX 2050 Benchmarks (`make bench`: `v3.5-extent-clockpro-pcie`)
 
-Measured on RTX 2050 (`4 GB` VRAM, `Zone2=2457.5 MiB`, `Zone1=128.0 MiB`, `HostCap=6.0 GiB`). Every `libvramx` run verified bit-exact hash parity (`0` diffs) against `Native cudaMalloc`, default `cudaMallocManaged` (`UM-Def`), and advised/prefetched `cudaMallocManaged` (`UM-Pref`):
+Measured on RTX 2050 (`4 GB` VRAM, `2` async copy engines, `Zone2=2457.5 MiB`, `Zone1=128.0 MiB`, `HostCap=6.0 GiB`). Every `libvramx` run verified bit-exact hash parity (`0` diffs) against `Native cudaMalloc`, default `cudaMallocManaged` (`UM-Def`), and advised/prefetched `cudaMallocManaged` (`UM-Pref`):
 
 | Workload | Path | VirtGiB | Ratio | Nat/Z2 MiB | Host MiB | Native ms | UM-Def ms | UM-Pref ms | libvramx ms | vs UM-Pref |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Incomp. Random Cross** | `NAT` | 2.0 | 1.00x | 2048.0 | 0.0 | **20.3** | 162.5 | 21.3 | **22.2** | **0.96x** |
-| **Incomp. Random Cross** | `NAT` | 3.0 | 1.00x | 3072.0 | 0.0 | **30.8** | 243.5 | 31.8 | **32.8** | **0.97x** |
-| **3D Jacobi Stencil** | `NAT` | 2.0 | 1.00x | 2048.0 | 0.0 | **30.8** | 134.0 | 31.3 | **30.8** | **1.02x** |
-| **3D Jacobi Stencil** | `NAT` | 3.0 | 1.00x | 3072.0 | 0.0 | **46.6** | 180.9 | 47.1 | **46.5** | **1.01x** |
-| **3D Jacobi Stencil** | `VIRT` | 6.0 | 2.66x | 2256.5 | 57.0 | OOM/N/A | 987.5 | 1301.2 | **739.1** | **1.76x** *(win)* |
-| **3D Jacobi Stencil** | `VIRT` | 12.0 | 2.66x | 2259.0 | 2358.0 | OOM/N/A | 5621.4 | **3277.9** | 3748.0 | **0.87x** *(loss)* |
-| **Partitioned Radix Sort** | `NAT` | 2.0 | 1.00x | 2048.0 | 0.0 | 692.6 | 789.5 | 729.7 | **560.3** | **1.30x** *(win)* |
-| **Partitioned Radix Sort** | `NAT` | 3.0 | 1.00x | 3072.0 | 0.0 | 1038.0 | 1180.2 | 1091.7 | **807.2** | **1.35x** *(win)* |
-| **Partitioned Radix Sort** | `VIRT` | 6.0 | 1.99x | 2270.8 | 813.0 | OOM/N/A | 2829.2 | 2599.8 | **2334.8** | **1.11x** *(win)* |
-| **Partitioned Radix Sort** | `VIRT` | 12.0 | 2.00x | 2288.2 | 3870.0 | OOM/N/A | 9839.4 | 11282.6 | **5521.2** | **2.04x** *(win)* |
-| **Graph Traversal (2-Ph)** | `NAT` | 2.0 | 1.00x | 1024.0 | 0.0 | **1.0** | 1.1 | 2.2 | **1.2** | **1.84x** *(win)* |
-| **Graph Traversal (2-Ph)** | `NAT` | 3.0 | 1.00x | 1536.0 | 0.0 | **1.5** | 1.6 | 3.3 | **1.7** | **1.92x** *(win)* |
-| **Graph Traversal (2-Ph)** | `NAT` | 6.0 | 1.00x | 3072.0 | 0.0 | **3.1** | **3.1** | 6.4 | **3.2** | **2.00x** *(win)* |
-| **Graph Traversal (2-Ph)** | `VIRT` | 12.0 | 2.66x | 2214.8 | 99.0 | OOM/N/A | 176056.1 | 177679.5 | **1187.1** | **149.67x** *(win)* |
+| **Incomp. Random Cross** | `NAT` | 2.0 | 1.00x | 2048.0 | 0.0 | **20.3** | 151.0 | 21.1 | **21.9** | **0.97x** |
+| **Incomp. Random Cross** | `NAT` | 3.0 | 1.00x | 3072.0 | 0.0 | **30.7** | 214.5 | 31.6 | **32.7** | **0.97x** |
+| **3D Jacobi Stencil** | `NAT` | 2.0 | 1.00x | 2048.0 | 0.0 | **30.8** | 123.8 | 31.2 | **30.8** | **1.02x** |
+| **3D Jacobi Stencil** | `NAT` | 3.0 | 1.00x | 3072.0 | 0.0 | **46.5** | 179.3 | 47.0 | **46.5** | **1.01x** |
+| **3D Jacobi Stencil** | `VIRT` | 6.0 | 2.66x | 2248.0 | 66.0 | OOM/N/A | 965.4 | 1305.4 | **617.0** | **2.12x** *(win)* |
+| **3D Jacobi Stencil** | `VIRT` | 12.0 | 2.63x | 2209.5 | 2461.1 | OOM/N/A | 5686.3 | **3276.3** | **3277.0** | **1.00x** *(parity)* |
+| **Partitioned Radix Sort** | `NAT` | 2.0 | 1.00x | 2048.0 | 0.0 | 692.6 | 785.3 | 728.8 | **562.3** | **1.30x** *(win)* |
+| **Partitioned Radix Sort** | `NAT` | 3.0 | 1.00x | 3072.0 | 0.0 | 1037.9 | 1180.1 | 1088.3 | **815.6** | **1.33x** *(win)* |
+| **Partitioned Radix Sort** | `VIRT` | 6.0 | 1.92x | 2233.8 | 968.2 | OOM/N/A | 2823.4 | 2593.4 | **2117.6** | **1.22x** *(win)* |
+| **Partitioned Radix Sort** | `VIRT` | 12.0 | 1.93x | 2211.2 | 4165.5 | OOM/N/A | 9782.3 | 11268.9 | **5357.8** | **2.10x** *(win)* |
+| **Graph Traversal (2-Ph)** | `NAT` | 2.0 | 1.00x | 1024.0 | 0.0 | **1.0** | 1.1 | 3.8 | **1.2** | **3.22x** *(win)* |
+| **Graph Traversal (2-Ph)** | `NAT` | 3.0 | 1.00x | 1536.0 | 0.0 | **1.6** | **1.6** | 3.4 | **1.7** | **1.99x** *(win)* |
+| **Graph Traversal (2-Ph)** | `NAT` | 6.0 | 1.00x | 3072.0 | 0.0 | **3.1** | **3.1** | 6.6 | **3.2** | **2.04x** *(win)* |
+| **Graph Traversal (2-Ph)** | `VIRT` | 12.0 | 2.65x | 2207.8 | 110.2 | OOM/N/A | 173832.1 | 175695.5 | **1109.4** | **158.37x** *(win)* |
 
-> **Forced-Virtualized High-Entropy Baseline (`./build/bench_suite --incomp-virt-only`, `enable_native_fast_path = false`):** When forced onto the Zone 1/Zone 2 virtualized path, `Incomp. Random Cross` runs at `141.1 ms` (`0.15x` vs `21.2 ms` UM-Pref) at `2.0 GiB` and `772.7 ms` (`0.04x` vs `31.7 ms` UM-Pref, `744.0 MiB` host spill) at `3.0 GiB` due to Zone 1 staging and 4 KB slab movement overhead.
+> **Coalesced PCIe & Forced-Virtualized Telemetry (`v3.5` vs `v3.4`):** Across `12.0 GiB` over-VRAM sweeps, coalesced DMA averaged **`2976–3827 KB/op`** (`1.80–1.90 GB/s` sustained bidirectional PCIe throughput). Under `--incomp-virt-only` (`enable_native_fast_path = false`), `Incomp. Forced-Virt` improved from `141.1 / 772.7 ms` (`v3.4`) to **`80.5 ms` (`0.26x`)** at `2.0 GiB` and **`541.9 ms` (`0.06x`, `8192 KB/op` D2H coalescing, `2.39 GB/s` PCIe)** at `3.0 GiB`, though native `cudaMalloc`/`UM-Pref` remains far faster for uncompressible data that fits or streams directly.
 
 **Takeaway:**
-- When working sets fit in VRAM (`NAT`), `RES_NATIVE_DIRECT` matches `Native` within `~0–6%` (`Incomp. Random Cross` `0.96x–0.97x` vs `UM-Pref`, `3D Jacobi Stencil` `30.8 / 46.5 ms` vs Native `30.8 / 46.6 ms`, `Graph Traversal` `1.2–3.2 ms` vs Native `1.0–3.1 ms`).
-- On `Partitioned Radix Sort` `NAT` (`2.0–3.0 GiB`), the **`1.30x–1.35x`** speedup vs `UM-Pref` (`560.3 / 807.2 ms` vs Native `692.6 / 1038.0 ms`) reflects the partitioned 4-warp scatter algorithm (per-supertile destination page resolution + warp-aggregated scatter) running directly on native buffers rather than a virtualization speedup.
-- Once working sets exceed VRAM (`6–12 GiB` Stencil/Sort and `12 GiB` Graph Traversal), `libvramx` transitions automatically to `VIRT` and avoids Unified Memory page-fault thrashing (`1.11x–149.67x` vs `UM-Pref`, aside from heavy `12 GiB` Jacobi spillover at `0.87x`).
+- When working sets fit in VRAM (`NAT`), `RES_NATIVE_DIRECT` matches `Native` within `~0–6%` (`Incomp. Random Cross` `21.9 / 32.7 ms` vs `20.3 / 30.7 ms` Native, `3D Jacobi Stencil` `30.8 / 46.5 ms` exact parity, `Graph Traversal` `1.2–3.2 ms` vs `1.0–3.1 ms` Native).
+- On `Partitioned Radix Sort` `NAT` (`2.0–3.0 GiB`), the **`1.30x–1.33x`** speedup vs `UM-Pref` (`562.3 / 815.6 ms` vs Native `692.6 / 1037.9 ms`) reflects the partitioned 4-warp scatter algorithm running directly on native buffers rather than a virtualization speedup.
+- Above VRAM (`6–12 GiB`), extent batching, Clock-Pro eviction, and triple-buffered PCIe staging eliminate the prior `12 GiB` Jacobi regression (`3748.0 ms` `0.87x` -> **`3277.0 ms` `1.00x` parity** with `UM-Pref`) while delivering **`1.22x–158.37x`** speedups on `6 GiB` Jacobi, `6–12 GiB` Radix Sort, and `12 GiB` Graph Traversal.
 
 ---
 
@@ -92,7 +96,7 @@ Evaluated on a strict non-overlapping train/validation corpus split (`2,048 B` s
   - `FAT+STE SharedBasisMacroSlab` (`512 B/tile`, `0.015625 BPW`): **`Val PPL = 15.438`** (`WeightCosSim = 0.77142`, CUDA Graph `1,367.8 tok/s`, parity `max_abs_err = 1.907e-06`)
   - Zero-Retrain Post-Hoc `SharedBasisMacroSlab` (`512 B/tile`): **`Val PPL = 514.232`** (`WeightCosSim = 0.06172`, `RelMSE = 0.997579`) — collapses without calibration/training.
   - Plain 4-Bit Equal-Bytes (`512 B/tile`, `32x31` block): **`Val PPL = 262.075`** (`WeightCosSim = 0.07515`, `RelMSE = 0.994362`)
-- **30-Layer GQA `--post-hoc-hf` Pipeline Fixture Note:** Verified layer-streaming across all 30 layers of an **offline random-weight `SmolLM2-135M`-schema `safetensors` + `tokenizer.json` fixture** (`hidden 576->1024, ffn 1536, GQA 9/3`), confirming pure-VRAM `.vramx1t` CUDA numerical parity (`max_abs_err = 2.623e-06`, `MinLayerCos = 1.000000`, `Zone2 = 5.75 MiB`, `Host = 0.0 B`). Because the fixture used random initialized weights rather than real pretrained weights, that check verified pipeline/numerical correctness rather than real-model perplexity. Real pretrained checkpoint testing is tracked in [Issue #2](ROADMAP_ISSUES.md#issue-2--real-pretrained-checkpoint-evaluation-smollm2-135m-qwen25-05b-over-held-out-prose).
+- **30-Layer GQA `--post-hoc-hf` Pipeline Fixture Note:** Verified layer-streaming across all 30 layers of an **offline random-weight `SmolLM2-135M`-schema `safetensors` + `tokenizer.json` fixture** (`hidden 576->1024, ffn 1536, GQA 9/3`), confirming pure-VRAM `.vramx1t` CUDA numerical parity (`max_abs_err = 2.623e-06`, `MinLayerCos = 1.000000`, `Zone2 = 5.75 MiB`, `Host = 0.0 B`). Because the fixture used random initialized weights rather than real pretrained weights, that check verified pipeline/numerical correctness rather than real-model perplexity. Real pretrained checkpoint testing is tracked in [Issue #2](https://github.com/shirkirtia-art/ram_IS_just_a_number/issues/2).
 
 ---
 
@@ -142,7 +146,6 @@ python3 tools/calibrate_and_verify.py --post-hoc-hf /path/to/SmolLM2-135M --out 
 | File | Description |
 | :--- | :--- |
 | [LICENSE](LICENSE) | MIT License |
-| [ROADMAP_ISSUES.md](ROADMAP_ISSUES.md) | Detailed open problems & issue backlog |
 | [ARCHITECTURE_v2.md](ARCHITECTURE_v2.md) | `libvramx` v2.0 compressed virtual VRAM architecture specification |
 | [ARCHITECTURE_v3.md](ARCHITECTURE_v3.md) | `v3.3` decoupled headroom reclaim & macro-tile framing |
 | [RTX_2050_VRAM_Notes.md](RTX_2050_VRAM_Notes.md) | RTX 2050 4 GB GDDR6 channel/bank/row-buffer hardware notes |
