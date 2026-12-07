@@ -229,6 +229,81 @@ extern "C" __global__ void test_zone1_and_host_views_kernel(
     }
 }
 
+// Test 2C: CompressionHint (AUTO, UNCOMPRESSED, FORCE_COMPRESSED), 32-word warp sample
+// entropy pre-check, and 91-burst (>=1.40x) gain gate verification
+extern "C" __global__ void test_hint_and_gain_gate_kernel(
+        vramx::Zone2SlabAllocator alloc,
+        const uint32_t* src_pages,
+        const uint32_t* domains,
+        const uint32_t* hints,
+        vramx::VramxPTE* pte_table,
+        const uint8_t* zone1_base,
+        uint32_t num_pages,
+        uint32_t* out_words_used,
+        uint32_t* out_sample_bypass,
+        uint32_t* fail_count) {
+    __shared__ alignas(16) uint32_t smem_src[vramx::VRAMX_PAGE_WORDS];
+    __shared__ alignas(16) uint32_t smem_dec[vramx::VRAMX_PAGE_WORDS];
+    __shared__ vramx::WarpTlbEntry warp_tlb[vramx::VRAMX_WARP_TLB_ENTRIES];
+
+    uint32_t pid = blockIdx.x;
+    uint32_t lane = threadIdx.x & 31u;
+    if (pid >= num_pages) return;
+
+    vramx::warp_tlb_invalidate(warp_tlb);
+    for (uint32_t c = 0u; c < vramx::VRAMX_BDI_CHUNKS; ++c) {
+        smem_src[c * 32u + lane] = src_pages[pid * vramx::VRAMX_PAGE_WORDS + c * 32u + lane];
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    vramx::BdiDomain dom = static_cast<vramx::BdiDomain>(domains[pid]);
+    vramx::CompressionHint hint = static_cast<vramx::CompressionHint>(hints[pid] & 0xFFu);
+    bool sb = vramx::bdi_warp_sample_should_bypass(smem_src, dom);
+    if (lane == 0u) {
+        out_sample_bypass[pid] = sb ? 1u : 0u;
+    }
+
+    bool alloc_failed = false;
+    vramx::VramxPTE pte = vramx::compress_page_and_alloc(
+        alloc, smem_src, dom, false, 1u, &alloc_failed, hint);
+    if (alloc_failed) {
+        if (lane == 0u) atomicAdd(fail_count, 1u);
+        return;
+    }
+
+    if (lane == 0u) {
+        pte_table[pid] = pte;
+        if (pte.residency() == vramx::RES_ZERO_ELIDED) {
+            out_words_used[pid] = 0u;
+        } else if (pte.codec() == vramx::CODEC_RAW_4KB) {
+            out_words_used[pid] = vramx::VRAMX_PAGE_WORDS;
+        } else {
+            const uint32_t* hdr = reinterpret_cast<const uint32_t*>(pte.zone2_ptr(alloc.zone2_base));
+            out_words_used[pid] = hdr[0] >> 16;
+        }
+    }
+    __threadfence();
+    __syncwarp(0xFFFFFFFFu);
+
+    vramx::page_view<uint32_t> view = vramx::page_view<uint32_t>::acquire_read(
+        warp_tlb, pte_table, pid, alloc.zone2_base, zone1_base, smem_dec);
+    if (!view.ok || view.ptr == nullptr) {
+        if (lane == 0u) atomicAdd(fail_count, 1u);
+        return;
+    }
+    for (uint32_t c = 0u; c < vramx::VRAMX_BDI_CHUNKS; ++c) {
+        uint32_t idx = c * 32u + lane;
+        if (view[idx] != smem_src[idx]) {
+            atomicAdd(fail_count, 1u);
+        }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    if (lane == 0u && pte.residency() == vramx::RES_VRAM_COMPRESSED) {
+        alloc.free_slab(pte.vram_slab_32B(), pte.bursts());
+    }
+}
+
 // Test 3: Batch Compression & Decompression Throughput / Ratio Benchmarks (4 warps/CTA)
 extern "C" __global__ void bench_compress_batch_kernel(
         vramx::Zone2SlabAllocator alloc,
@@ -836,6 +911,127 @@ int main(int argc, char** argv) {
         rt.free(d_zone1);
         destroy_allocator(rt, alloc);
         std::printf("[PASS] Test 2: All 7 BDI bit-widths, mixed chunks, zero elision, RAW fallback, Zone1 direct & Host rejection\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 2C: 32-word warp sample entropy check, 1.40x (91-burst) gain gate, and CompressionHint
+    // ------------------------------------------------------------------------
+    {
+        uint32_t np = 8u;
+        std::vector<uint32_t> h_src(np * vramx::VRAMX_PAGE_WORDS, 0u);
+        std::vector<uint32_t> h_dom(np, vramx::BDI_UNSIGNED_U32);
+        std::vector<uint32_t> h_hints(np, static_cast<uint32_t>(vramx::CompressionHint::AUTO));
+
+        // Page 0: Full random noise + AUTO -> sample bypasses -> CODEC_RAW_4KB
+        uint32_t rng_c = 0xDEADBEEFu;
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            h_src[0 * 1024 + i] = xorshift32(rng_c);
+        }
+
+        // Page 1: F32 3D heat grid (298.15f + delta) + AUTO -> sample MUST NOT false-abort -> BDI
+        h_dom[1] = vramx::BDI_FLOAT_F32;
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            float f = 298.15f + static_cast<float>((i & 31u) * 4u) * 3.0517578e-5f;
+            h_src[1 * 1024 + i] = float_as_u32(f);
+        }
+
+        // Pages 2 & 3: Constructed ~93-raw-burst page (20 chunks @ bw=16, 12 chunks @ bw=32 = 740 words)
+        // Lane 0 of every chunk is in [0..65535] so 32-word sample passes (bits<=16<=20),
+        // exercising the exact 91-burst (1.40x) gain gate:
+        // Page 2 (AUTO): 93 > 91 -> rejected -> CODEC_RAW_4KB
+        // Page 3 (FORCE_COMPRESSED): 93 <= 96 -> packed -> CODEC_BDI_PACKED (words == 740, bursts == 96)
+        auto fill_93_burst_page = [&](uint32_t* dst) {
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                for (uint32_t l = 0u; l < 32u; ++l) {
+                    if (c < 20u) {
+                        dst[c * 32u + l] = (l * 1023u) & 0xFFFFu;
+                    } else {
+                        dst[c * 32u + l] = (l == 0u) ? 0u : ((l == 1u) ? 0x10000001u : (l * 7u));
+                    }
+                }
+            }
+        };
+        fill_93_burst_page(&h_src[2 * 1024]);
+        fill_93_burst_page(&h_src[3 * 1024]);
+        h_hints[3] = static_cast<uint32_t>(vramx::CompressionHint::FORCE_COMPRESSED);
+
+        // Page 4: Compressible bw=4 page + UNCOMPRESSED -> skips BDI -> CODEC_RAW_4KB
+        for (uint32_t i = 0u; i < 1024u; ++i) {
+            h_src[4 * 1024 + i] = 1000u + (i & 15u);
+        }
+        h_hints[4] = static_cast<uint32_t>(vramx::CompressionHint::UNCOMPRESSED);
+
+        // Pages 5 & 6: Mixed chunk offsets (c * 100000u) -> global span 22 bits (> 20)
+        // Page 5 (AUTO): 32-word sample bypasses -> CODEC_RAW_4KB
+        // Page 6 (FORCE_COMPRESSED): ignores 32-word sample -> CODEC_BDI_PACKED
+        for (uint32_t p_idx : {5u, 6u}) {
+            for (uint32_t c = 0u; c < 32u; ++c) {
+                for (uint32_t l = 0u; l < 32u; ++l) {
+                    h_src[p_idx * 1024 + c * 32u + l] = (c * 100000u) + (l & 7u);
+                }
+            }
+        }
+        h_hints[6] = static_cast<uint32_t>(vramx::CompressionHint::FORCE_COMPRESSED);
+
+        // Page 7: All-zero page + AUTO -> still elided as RES_ZERO_ELIDED
+        // (h_src[7] is already 0)
+
+        vramx::Zone2SlabAllocator alloc = create_allocator(rt, 64u);
+        uint32_t* d_src = rt.alloc<uint32_t>(h_src.size());
+        uint32_t* d_dom = rt.alloc<uint32_t>(np);
+        uint32_t* d_hints = rt.alloc<uint32_t>(np);
+        vramx::VramxPTE* d_ptes = rt.alloc<vramx::VramxPTE>(np);
+        uint32_t* d_words_used = rt.alloc<uint32_t>(np);
+        uint32_t* d_samp = rt.alloc<uint32_t>(np);
+        uint32_t* d_fail = rt.alloc<uint32_t>(1);
+        uint8_t* d_zone1 = rt.alloc<uint8_t>(vramx::VRAMX_PAGE_BYTES);
+
+        rt.h2d(d_src, h_src.data(), h_src.size() * sizeof(uint32_t));
+        rt.h2d(d_dom, h_dom.data(), np * sizeof(uint32_t));
+        rt.h2d(d_hints, h_hints.data(), np * sizeof(uint32_t));
+        rt.memset_zero(d_fail, sizeof(uint32_t));
+
+#ifdef VRAMX_USE_NVRTC
+        void* args_2c[] = {
+            &alloc, &d_src, &d_dom, &d_hints, &d_ptes, &d_zone1, &np,
+            &d_words_used, &d_samp, &d_fail
+        };
+        rt.launch("test_hint_and_gain_gate_kernel", np, 32u, args_2c);
+#else
+        test_hint_and_gain_gate_kernel<<<np, 32u>>>(
+            alloc, d_src, d_dom, d_hints, d_ptes, d_zone1, np,
+            d_words_used, d_samp, d_fail);
+#endif
+        rt.sync();
+
+        std::vector<uint32_t> h_words(np, 0u), h_samp(np, 0u);
+        std::vector<vramx::VramxPTE> h_ptes(np);
+        uint32_t h_fail = 0u;
+        rt.d2h(h_words.data(), d_words_used, np * sizeof(uint32_t));
+        rt.d2h(h_samp.data(), d_samp, np * sizeof(uint32_t));
+        rt.d2h(h_ptes.data(), d_ptes, np * sizeof(vramx::VramxPTE));
+        rt.d2h(&h_fail, d_fail, sizeof(uint32_t));
+        assert(h_fail == 0u);
+
+        assert(h_samp[0] == 1u && h_ptes[0].codec() == vramx::CODEC_RAW_4KB);
+        assert(h_samp[1] == 0u && h_ptes[1].codec() == vramx::CODEC_BDI_PACKED);
+        assert(h_samp[2] == 0u && h_ptes[2].codec() == vramx::CODEC_RAW_4KB && h_words[2] == 1024u);
+        assert(h_ptes[3].codec() == vramx::CODEC_BDI_PACKED && h_words[3] == 740u && h_ptes[3].bursts() == 96u);
+        assert(h_ptes[4].codec() == vramx::CODEC_RAW_4KB && h_words[4] == 1024u);
+        assert(h_samp[5] == 1u && h_ptes[5].codec() == vramx::CODEC_RAW_4KB);
+        assert(h_ptes[6].codec() == vramx::CODEC_BDI_PACKED);
+        assert(h_ptes[7].residency() == vramx::RES_ZERO_ELIDED && h_words[7] == 0u);
+
+        rt.free(d_src);
+        rt.free(d_dom);
+        rt.free(d_hints);
+        rt.free(d_ptes);
+        rt.free(d_words_used);
+        rt.free(d_samp);
+        rt.free(d_fail);
+        rt.free(d_zone1);
+        destroy_allocator(rt, alloc);
+        std::printf("[PASS] Test 2C: 32-word sample entropy gate, 91-burst (1.40x) gain gate, and CompressionHint (AUTO/UNCOMPRESSED/FORCE_COMPRESSED)\n");
     }
 
     // ------------------------------------------------------------------------

@@ -26,6 +26,7 @@ struct page_view {
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
     // Spec 5: Must be invoked uniformly by all 32 lanes of a warp.
     // `smem_4kb_scratch` must point to a 4,096-byte Shared Memory buffer (16-byte aligned).
+    // Acquire read view; when native_ptr != nullptr, bypass TLB/PTE/SMEM via single warp-uniform branch.
     VRAMX_D static page_view<T> acquire_read(
             WarpTlbEntry* my_tlb,
             const VramxPTE* pte_table,
@@ -34,8 +35,17 @@ struct page_view {
             const uint8_t* zone1_base,
             T* smem_4kb_scratch,
             uint32_t* tlb_hits = nullptr,
-            uint32_t* tlb_misses = nullptr) {
+            uint32_t* tlb_misses = nullptr,
+            const T* native_ptr = nullptr,
+            uint32_t page_idx = 0u) {
         page_view<T> view{};
+        if (native_ptr != nullptr) {
+            view.ptr = native_ptr + static_cast<size_t>(page_idx) * kElementsPerPage;
+            view.pte = VramxPTE::make_zero_elided(0u);
+            view.is_direct_global = true;
+            view.ok = true;
+            return view;
+        }
         view.pte = warp_tlb_lookup(my_tlb, pte_table, vpage_id, tlb_hits, tlb_misses);
         uint32_t res = view.pte.residency();
 
@@ -81,14 +91,19 @@ struct page_view {
         return view;
     }
 
-    // Acquire a writable global pointer for a page already checked out to Zone 1.
-    VRAMX_D static T* acquire_zone1_write(
+    // Acquire writable pointer (bypasses TLB/PTE/Zone1 when native_ptr != nullptr).
+    VRAMX_D static T* acquire_write(
             WarpTlbEntry* my_tlb,
             const VramxPTE* pte_table,
             uint32_t vpage_id,
             uint8_t* zone1_base,
             uint32_t* tlb_hits = nullptr,
-            uint32_t* tlb_misses = nullptr) {
+            uint32_t* tlb_misses = nullptr,
+            T* native_ptr = nullptr,
+            uint32_t page_idx = 0u) {
+        if (native_ptr != nullptr) {
+            return native_ptr + static_cast<size_t>(page_idx) * kElementsPerPage;
+        }
         VramxPTE pte = warp_tlb_lookup(my_tlb, pte_table, vpage_id, tlb_hits, tlb_misses);
         if (pte.residency() != RES_ZONE1_ACTIVE) {
             return nullptr;
@@ -96,8 +111,22 @@ struct page_view {
         return reinterpret_cast<T*>(pte.zone1_ptr(zone1_base));
     }
 
+    // Backwards-compatible alias for acquire_write
+    VRAMX_D static T* acquire_zone1_write(
+            WarpTlbEntry* my_tlb,
+            const VramxPTE* pte_table,
+            uint32_t vpage_id,
+            uint8_t* zone1_base,
+            uint32_t* tlb_hits = nullptr,
+            uint32_t* tlb_misses = nullptr,
+            T* native_ptr = nullptr,
+            uint32_t page_idx = 0u) {
+        return acquire_write(
+            my_tlb, pte_table, vpage_id, zone1_base, tlb_hits, tlb_misses, native_ptr, page_idx);
+    }
+
     // Compress a 4 KB Shared Memory buffer directly into Zone 2 without Zone 1 staging,
-    // atomically swap the PTE, and enqueue any replaced Zone 2 slab in `df_queue`.
+    // or copy directly into native_ptr when RES_NATIVE_DIRECT is active.
     // Must be invoked uniformly by all 32 lanes of a warp; `smem_4kb_src` must be 16-byte aligned.
     VRAMX_D static bool commit_smem_page(
             Zone2SlabAllocator& alloc,
@@ -107,7 +136,17 @@ struct page_view {
             BdiDomain domain,
             DeferredFreeQueue* df_queue,
             uint32_t epoch,
-            uint32_t* fail_count = nullptr) {
+            uint32_t* fail_count = nullptr,
+            CompressionHint hint = CompressionHint::AUTO,
+            T* native_ptr = nullptr,
+            uint32_t page_idx = 0u) {
+        if (native_ptr != nullptr) {
+            uint8_t* dst = reinterpret_cast<uint8_t*>(
+                native_ptr + static_cast<size_t>(page_idx) * kElementsPerPage);
+            warp_copy_4kb_u4(dst, reinterpret_cast<const uint8_t*>(smem_4kb_src));
+            __syncwarp(0xFFFFFFFFu);
+            return true;
+        }
         uint32_t lane = threadIdx.x & 31u;
         bool alloc_failed = false;
         VramxPTE new_pte = compress_page_and_alloc(
@@ -116,7 +155,8 @@ struct page_view {
             domain,
             false,
             epoch,
-            &alloc_failed);
+            &alloc_failed,
+            hint);
         if (alloc_failed) {
             if (lane == 0u && fail_count != nullptr) {
                 atomicAdd(fail_count, 1u);

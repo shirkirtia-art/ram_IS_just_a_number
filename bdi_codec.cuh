@@ -9,8 +9,11 @@ constexpr uint32_t VRAMX_BDI_MAGIC = 0x56u; // 'V'
 constexpr uint32_t VRAMX_PAGE_WORDS = VRAMX_PAGE_BYTES / sizeof(uint32_t); // 1,024 words
 constexpr uint32_t VRAMX_BDI_CHUNKS = 32u;  // 32 chunks x 32 words (128 B/chunk)
 constexpr uint32_t VRAMX_BDI_HEADER_WORDS = 4u; // 16-byte page header
-constexpr uint32_t VRAMX_BDI_FALLBACK_BURSTS = 96u; // >96 bursts (3,072 B / 768 words) -> RAW_4KB
+constexpr uint32_t VRAMX_BDI_FALLBACK_BURSTS = 96u; // Hard cap: >96 bursts (3,072 B / 768 words) -> RAW_4KB
 constexpr uint32_t VRAMX_BDI_FALLBACK_WORDS = (VRAMX_BDI_FALLBACK_BURSTS * VRAMX_BURST_BYTES) / 4u; // 768
+constexpr uint32_t kMinBdiGainBursts = 91u;         // Adaptive gain gate: <= 91 bursts (2,912 B -> >=1.40x)
+constexpr uint32_t kMinBdiGainWords = (kMinBdiGainBursts * VRAMX_BURST_BYTES) / 4u; // 728 words
+constexpr uint32_t kWarpSampleMaxBits = 20u;        // Sample range >20 bits/elem cannot reach >=1.40x gain
 
 // Spec 1: Order-preserving 32-bit element domain transforms
 enum BdiDomain : uint32_t {
@@ -294,24 +297,61 @@ VRAMX_D void bdi_decode_chunk_warp(
     }
 }
 
-// Compress a 4 KB page (`src_page_4kb`, must be 16-byte aligned SMEM or global buffer),
-// allocate an appropriately quantized Zone 2 slab, write the compressed payload or
-// >96-burst CODEC_RAW_4KB fallback, and return the resulting VramxPTE.
-// Must be called uniformly by all 32 lanes of a warp (`__activemask() == 0xFFFFFFFFu`).
-VRAMX_D VramxPTE compress_page_and_alloc(
+// Shared CODEC_RAW_4KB allocator & writer for hint bypass, entropy early-abort, and gain gate.
+VRAMX_D VramxPTE bdi_emit_raw_4kb(
         Zone2SlabAllocator& alloc,
         const uint32_t* src_page_4kb,
-        BdiDomain domain,
-        bool is_dirty = false,
-        uint32_t epoch = 0u,
-        bool* alloc_failed = nullptr) {
+        bool is_dirty,
+        uint32_t epoch,
+        bool* alloc_failed) {
     uint32_t lane = threadIdx.x & 31u;
+    uint32_t slab_idx = 0u;
+    if (lane == 0u) {
+        slab_idx = alloc.alloc_slab(VRAMX_MAX_PAGE_BURSTS);
+    }
+    slab_idx = __shfl_sync(0xFFFFFFFFu, slab_idx, 0);
+    if (slab_idx == VRAMX_ALLOC_FAIL) {
+        if (alloc_failed != nullptr) *alloc_failed = true;
+        return VramxPTE::make_zero_elided(epoch);
+    }
+    uint8_t* dst = alloc.zone2_base + (static_cast<uint64_t>(slab_idx) << VRAMX_BURST_SHIFT);
+    warp_copy_4kb_u4(dst, reinterpret_cast<const uint8_t*>(src_page_4kb));
+    __syncwarp(0xFFFFFFFFu);
+    if (alloc_failed != nullptr) *alloc_failed = false;
+    return VramxPTE::make_vram_compressed(
+        slab_idx, VRAMX_MAX_PAGE_BURSTS, CODEC_RAW_4KB, is_dirty, epoch);
+}
 
-    // Pass 1: Analyze all 32 chunks (128 B each), detect all-zero pages, and compute
-    // each chunk's base_u and snapped bit-width code in lane-private registers.
-    uint32_t my_chunk_base_u = 0u;
-    uint32_t my_chunk_bw_code = 0u;
-    uint32_t any_nonzero = 0u;
+// 32-word warp-sampled entropy pre-check before the full 1,024-word scan:
+// Samples src_page_4kb[lane * 32], preserves domain order, and runs 5-step warp min/max.
+// Returns true if sample range > 20 bits/element (cannot achieve >=1.40x gain).
+VRAMX_D bool bdi_warp_sample_should_bypass(
+        const uint32_t* src_page_4kb,
+        BdiDomain domain) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t samp_raw = src_page_4kb[lane * 32u];
+    uint32_t samp_u = bdi_forward_transform(samp_raw, domain);
+    uint32_t min_s = warp_min_u32(samp_u);
+    uint32_t max_s = warp_max_u32(samp_u);
+    uint32_t range = max_s - min_s;
+    uint32_t bits = (range == 0u) ? 0u : (32u - static_cast<uint32_t>(__clz(static_cast<int>(range))));
+    return bits > kWarpSampleMaxBits;
+}
+
+// Analyze 32 chunks (128 B each), detect all-zero pages, and compute compressed word count.
+VRAMX_D void bdi_analyze_page(
+        const uint32_t* src_page_4kb,
+        BdiDomain domain,
+        uint32_t& my_chunk_base_u,
+        uint32_t& my_chunk_bw_code,
+        uint32_t& my_chunk_words,
+        uint32_t& prefix_words,
+        uint32_t& total_words,
+        uint32_t& any_nonzero) {
+    uint32_t lane = threadIdx.x & 31u;
+    my_chunk_base_u = 0u;
+    my_chunk_bw_code = 0u;
+    any_nonzero = 0u;
 
     #pragma unroll 4
     for (uint32_t c = 0u; c < VRAMX_BDI_CHUNKS; ++c) {
@@ -330,40 +370,60 @@ VRAMX_D VramxPTE compress_page_and_alloc(
         }
     }
 
+    my_chunk_words = 1u + bw_from_code(my_chunk_bw_code);
+    prefix_words = warp_inclusive_scan_u32(my_chunk_words);
+    uint32_t total_payload_words = __shfl_sync(0xFFFFFFFFu, prefix_words, 31);
+    total_words = VRAMX_BDI_HEADER_WORDS + total_payload_words;
+}
+
+// Compress a 4 KB page (`src_page_4kb`, must be 16-byte aligned SMEM or global buffer),
+// applying UNCOMPRESSED hint bypass, 32-word warp sample entropy pre-check, and the
+// 91-burst (>=1.40x) gain gate while preserving RES_ZERO_ELIDED for all-zero pages.
+// Must be called uniformly by all 32 lanes of a warp (`__activemask() == 0xFFFFFFFFu`).
+VRAMX_D VramxPTE compress_page_and_alloc(
+        Zone2SlabAllocator& alloc,
+        const uint32_t* src_page_4kb,
+        BdiDomain domain,
+        bool is_dirty = false,
+        uint32_t epoch = 0u,
+        bool* alloc_failed = nullptr,
+        CompressionHint hint = CompressionHint::AUTO) {
+    uint32_t lane = threadIdx.x & 31u;
+
+    if (hint == CompressionHint::UNCOMPRESSED) {
+        return bdi_emit_raw_4kb(alloc, src_page_4kb, is_dirty, epoch, alloc_failed);
+    }
+
+    if (hint == CompressionHint::AUTO && bdi_warp_sample_should_bypass(src_page_4kb, domain)) {
+        return bdi_emit_raw_4kb(alloc, src_page_4kb, is_dirty, epoch, alloc_failed);
+    }
+
+    uint32_t my_chunk_base_u = 0u;
+    uint32_t my_chunk_bw_code = 0u;
+    uint32_t my_chunk_words = 0u;
+    uint32_t prefix_words = 0u;
+    uint32_t total_words = 0u;
+    uint32_t any_nonzero = 0u;
+    bdi_analyze_page(
+        src_page_4kb, domain,
+        my_chunk_base_u, my_chunk_bw_code, my_chunk_words,
+        prefix_words, total_words, any_nonzero);
+
     // Zero-page elision: 0 bytes allocated in Zone 2
     if (any_nonzero == 0u) {
         if (alloc_failed != nullptr) *alloc_failed = false;
         return VramxPTE::make_zero_elided(epoch);
     }
 
-    uint32_t my_chunk_words = 1u + bw_from_code(my_chunk_bw_code);
-    uint32_t prefix_words = warp_inclusive_scan_u32(my_chunk_words);
-    uint32_t total_payload_words = __shfl_sync(0xFFFFFFFFu, prefix_words, 31);
-    uint32_t total_words = VRAMX_BDI_HEADER_WORDS + total_payload_words;
-
-    // Spec 4: >96-burst (3,072 B / 768 words) fallback to CODEC_RAW_4KB (128 bursts)
-    if (total_words > VRAMX_BDI_FALLBACK_WORDS) {
-        uint32_t slab_idx = 0u;
-        if (lane == 0u) {
-            slab_idx = alloc.alloc_slab(VRAMX_MAX_PAGE_BURSTS);
-        }
-        slab_idx = __shfl_sync(0xFFFFFFFFu, slab_idx, 0);
-        if (slab_idx == VRAMX_ALLOC_FAIL) {
-            if (alloc_failed != nullptr) *alloc_failed = true;
-            return VramxPTE::make_zero_elided(epoch);
-        }
-        uint8_t* dst = alloc.zone2_base + (static_cast<uint64_t>(slab_idx) << VRAMX_BURST_SHIFT);
-        warp_copy_4kb_u4(dst, reinterpret_cast<const uint8_t*>(src_page_4kb));
-        __syncwarp(0xFFFFFFFFu);
-        if (alloc_failed != nullptr) *alloc_failed = false;
-        return VramxPTE::make_vram_compressed(
-            slab_idx, VRAMX_MAX_PAGE_BURSTS, CODEC_RAW_4KB, is_dirty, epoch);
-    }
-
-    // Allocate quantized Zone 2 slab for BDI payload
     uint32_t compressed_bytes = total_words * 4u;
     uint32_t raw_bursts = (compressed_bytes + (VRAMX_BURST_BYTES - 1u)) >> VRAMX_BURST_SHIFT;
     if (raw_bursts == 0u) raw_bursts = 1u;
+
+    uint32_t max_bursts = (hint == CompressionHint::FORCE_COMPRESSED)
+        ? VRAMX_BDI_FALLBACK_BURSTS : kMinBdiGainBursts;
+    if (raw_bursts > max_bursts) {
+        return bdi_emit_raw_4kb(alloc, src_page_4kb, is_dirty, epoch, alloc_failed);
+    }
 
     uint32_t slab_idx = 0u;
     if (lane == 0u) {

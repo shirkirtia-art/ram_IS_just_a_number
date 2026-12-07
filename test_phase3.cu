@@ -47,6 +47,7 @@ extern "C" __global__ void t1_write_discard_kernel(
         uint32_t base_vpage,
         uint32_t vpage_offset,
         uint32_t page_count,
+        uint32_t* native_ptr,
         uint32_t* fail_count) {
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
     uint32_t warp_in_blk = threadIdx.x >> 5;
@@ -55,12 +56,14 @@ extern "C" __global__ void t1_write_discard_kernel(
     if (global_warp >= page_count) return;
 
     vramx::WarpTlbEntry* my_tlb = smem_tlb[warp_in_blk];
-    vramx::warp_tlb_invalidate(my_tlb);
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(my_tlb);
+    }
 
     uint32_t rel_page = vpage_offset + global_warp;
     uint32_t vpage = base_vpage + rel_page;
-    uint32_t* ptr = vramx::page_view<uint32_t>::acquire_zone1_write(
-        my_tlb, pte_table, vpage, zone1_base);
+    uint32_t* ptr = vramx::page_view<uint32_t>::acquire_write(
+        my_tlb, pte_table, vpage, zone1_base, nullptr, nullptr, native_ptr, rel_page);
     if (ptr == nullptr) {
         if (lane == 0u) atomicAdd(fail_count, 1u);
         return;
@@ -113,6 +116,7 @@ extern "C" __global__ void t1_verify_read_kernel(
         uint32_t page_count,
         uint32_t add_val,
         uint32_t expect_zero,
+        const uint32_t* native_ptr,
         uint32_t* fail_count) {
     __shared__ alignas(16) uint32_t smem_dec[4][vramx::VRAMX_PAGE_WORDS];
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
@@ -122,12 +126,15 @@ extern "C" __global__ void t1_verify_read_kernel(
     if (global_warp >= page_count) return;
 
     vramx::WarpTlbEntry* my_tlb = smem_tlb[warp_in_blk];
-    vramx::warp_tlb_invalidate(my_tlb);
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(my_tlb);
+    }
 
     uint32_t rel_page = vpage_offset + global_warp;
     uint32_t vpage = base_vpage + rel_page;
     vramx::page_view<uint32_t> view = vramx::page_view<uint32_t>::acquire_read(
-        my_tlb, pte_table, vpage, zone2_base, zone1_base, smem_dec[warp_in_blk]);
+        my_tlb, pte_table, vpage, zone2_base, zone1_base, smem_dec[warp_in_blk],
+        nullptr, nullptr, native_ptr, rel_page);
     if (!view.ok || view.ptr == nullptr) {
         if (lane == 0u) atomicAdd(fail_count, 1u);
         return;
@@ -139,6 +146,44 @@ extern "C" __global__ void t1_verify_read_kernel(
         if (view[elem] != exp) {
             atomicAdd(fail_count, 1u);
         }
+    }
+}
+
+extern "C" __global__ void t3_write_random_kernel(
+        const vramx::VramxPTE* pte_table,
+        uint8_t* zone1_base,
+        uint32_t base_vpage,
+        uint32_t vpage_offset,
+        uint32_t page_count,
+        uint32_t* native_ptr,
+        uint32_t* fail_count) {
+    __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
+    uint32_t warp_in_blk = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t global_warp = blockIdx.x * 4u + warp_in_blk;
+    if (global_warp >= page_count) return;
+
+    vramx::WarpTlbEntry* my_tlb = smem_tlb[warp_in_blk];
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(my_tlb);
+    }
+
+    uint32_t rel_page = vpage_offset + global_warp;
+    uint32_t* ptr = vramx::page_view<uint32_t>::acquire_write(
+        my_tlb, pte_table, base_vpage + rel_page, zone1_base,
+        nullptr, nullptr, native_ptr, rel_page);
+    if (ptr == nullptr) {
+        if (lane == 0u) atomicAdd(fail_count, 1u);
+        return;
+    }
+
+    for (uint32_t c = 0u; c < vramx::VRAMX_BDI_CHUNKS; ++c) {
+        uint32_t elem = c * 32u + lane;
+        uint32_t x = (rel_page * 747796405u) ^ (elem * 2891336453u) ^ 0x9E3779B9u;
+        x ^= x >> 16;
+        x *= 0x85EBCA6Bu;
+        x ^= x >> 13;
+        ptr[elem] = x;
     }
 }
 
@@ -333,6 +378,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     {
         vramx::RuntimeConfig cfg;
+        cfg.enable_native_fast_path = false;
         cfg.max_virtual_pages = 16777216u; // 64 GiB virtual space (128 MiB PTE table)
         cfg.zone2_superslabs = 8192u;      // 2.0 GiB Zone 2 pool
         cfg.zone1_frames = 65536u;         // 256 MiB Zone 1 scratchpad
@@ -373,14 +419,15 @@ int main(int argc, char** argv) {
                     uint32_t base_vp = big_buf.base_vpage;
                     uint32_t vo = off;
                     uint32_t pc = tile_pages;
+                    uint32_t* nat = r.buffer_native_ptr(big_buf);
                     uint32_t* df = d_fail;
                     uint32_t blocks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z1, &base_vp, &vo, &pc, &df};
+                    void* args[] = {&ptes, &z1, &base_vp, &vo, &pc, &nat, &df};
                     r.launch_kernel(user_mod, "t1_write_discard_kernel", blocks, 128u, 0u, stream, args);
 #else
                     t1_write_discard_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z1, base_vp, vo, pc, d_fail);
+                        ptes, z1, base_vp, vo, pc, nat, d_fail);
 #endif
                 }
             });
@@ -436,14 +483,15 @@ int main(int argc, char** argv) {
                     uint32_t pc = tile_pages;
                     uint32_t av = add_val;
                     uint32_t ez = vr.exp_zero;
+                    const uint32_t* nat = r.buffer_native_ptr(big_buf);
                     uint32_t* df = d_fail;
                     uint32_t blocks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z2, &z1, &base_vp, &vo, &pc, &av, &ez, &df};
+                    void* args[] = {&ptes, &z2, &z1, &base_vp, &vo, &pc, &av, &ez, &nat, &df};
                     r.launch_kernel(user_mod, "t1_verify_read_kernel", blocks, 128u, 0u, stream, args);
 #else
                     t1_verify_read_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z2, z1, base_vp, vo, pc, av, ez, d_fail);
+                        ptes, z2, z1, base_vp, vo, pc, av, ez, nat, d_fail);
 #endif
                 }
             });
@@ -470,6 +518,7 @@ int main(int argc, char** argv) {
     // ------------------------------------------------------------------------
     {
         vramx::RuntimeConfig cfg;
+        cfg.enable_native_fast_path = false;
         cfg.max_virtual_pages = 262144u;   // 1 GiB virtual space
         cfg.zone2_superslabs = 256u;       // 64 MiB Zone 2
         cfg.zone1_frames = 4096u;          // 16 MiB Zone 1
@@ -622,6 +671,171 @@ int main(int argc, char** argv) {
         assert(st_final.bulk_d2h_transfers > 0ull);
         assert(st_final.bulk_h2d_transfers > 0ull);
         assert(st_final.reclaimed_slabs > 0ull);
+
+#ifdef VRAMX_USE_NVRTC
+        rt.unload_cuda_module(user_mod);
+#endif
+        rt.shutdown();
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 3: RES_NATIVE_DIRECT Fast Path, 1.0 GiB -> Virtualized Demotion Parity & Auto-Bypass
+    // ------------------------------------------------------------------------
+    {
+        vramx::RuntimeConfig cfg;
+        cfg.enable_native_fast_path = true;
+        cfg.native_headroom_margin_bytes = 256ull * 1024ull * 1024ull;
+        cfg.max_virtual_pages = 2097152u; // 8 GiB virtual space
+        cfg.zone2_superslabs = 4096u;     // 1.0 GiB Zone 2 pool (sufficient for 1.0 GiB @ 2.67x)
+        cfg.zone1_frames = 32768u;        // 128 MiB Zone 1 scratchpad
+        cfg.host_pool_bytes = 3ULL << 30; // 3.0 GiB Host RAM
+        cfg.staging_bytes = 8u * 1024u * 1024u;
+        cfg.source_dir = src_dir;
+
+        vramx::Runtime rt;
+        rt.init(cfg);
+#ifdef VRAMX_USE_NVRTC
+        void* user_mod = rt.compile_cuda_module(src_dir + "/test_phase3.cu");
+#endif
+
+        vramx::RuntimeStats st_init = rt.get_stats();
+        assert(!st_init.virtualized_active);
+        assert(st_init.zone2_total_superslabs == 0u);
+        assert(st_init.native_direct_bytes == 0ull);
+
+        // Allocate 1.0 GiB buffer (262,144 pages): must land in RES_NATIVE_DIRECT
+        const uint32_t pages_1gb = 262144u;
+        const size_t elems_1gb = static_cast<size_t>(pages_1gb) * vramx::VRAMX_PAGE_WORDS;
+        vramx::buffer<uint32_t> buf_a = rt.alloc_buffer<uint32_t>(
+            elems_1gb, vramx::BDI_UNSIGNED_U32);
+        assert(buf_a.is_native_direct);
+        assert(buf_a.native_ptr != nullptr);
+        assert(rt.is_buffer_native_direct(buf_a.buffer_id));
+        vramx::RuntimeStats st_nat = rt.get_stats();
+        assert(!st_nat.virtualized_active);
+        assert(st_nat.native_direct_bytes == (1ULL << 30));
+
+        uint32_t* d_fail = alloc_fail_counter(rt);
+
+        // Populate full 1.0 GiB via RES_NATIVE_DIRECT fast path (bypasses Zone 1/PTE)
+        const uint32_t tile_pages = 16384u;
+        std::vector<vramx::TileTask> fill_tasks;
+        for (uint32_t off = 0u; off < pages_1gb; off += tile_pages) {
+            uint32_t cnt = std::min(tile_pages, pages_1gb - off);
+            fill_tasks.push_back(vramx::TileTask{
+                buf_a.buffer_id, off, cnt, vramx::ACCESS_WRITE_DISCARD,
+                [=, &buf_a](vramx::Runtime& r, uint32_t, void* stream) {
+                    const vramx::VramxPTE* ptes = r.device_pte_table();
+                    uint8_t* z1 = r.device_zone1_base();
+                    uint32_t base_vp = buf_a.base_vpage;
+                    uint32_t vo = off;
+                    uint32_t pc = cnt;
+                    uint32_t* nat = r.buffer_native_ptr(buf_a);
+                    uint32_t* df = d_fail;
+                    uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                    void* args[] = {&ptes, &z1, &base_vp, &vo, &pc, &nat, &df};
+                    r.launch_kernel(user_mod, "t1_write_discard_kernel", blocks, 128u, 0u, stream, args);
+#else
+                    t1_write_discard_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                        ptes, z1, base_vp, vo, pc, nat, d_fail);
+#endif
+                }
+            });
+        }
+        rt.submit(fill_tasks);
+        vramx::RuntimeStats st_after_fill = rt.get_stats();
+        assert(!st_after_fill.virtualized_active);
+        assert(st_after_fill.zone1_flushes == 0ull);
+        assert(st_after_fill.zone1_checkouts == 0ull);
+
+        // Trigger seamless pressure demotion by allocating 3.0 GiB buffer (exceeds 4 GB VRAM)
+        const uint32_t pages_3gb = 786432u;
+        const size_t elems_3gb = static_cast<size_t>(pages_3gb) * vramx::VRAMX_PAGE_WORDS;
+        vramx::buffer<uint32_t> buf_b = rt.alloc_buffer<uint32_t>(
+            elems_3gb, vramx::BDI_UNSIGNED_U32);
+        assert(!buf_b.is_native_direct);
+        assert(buf_b.native_ptr == nullptr);
+        assert(!rt.is_buffer_native_direct(buf_a.buffer_id));
+        assert(rt.buffer_native_ptr(buf_a) == nullptr);
+
+        vramx::RuntimeStats st_dem = rt.get_stats();
+        assert(st_dem.virtualized_active);
+        assert(st_dem.demotion_count >= 1ull);
+        assert(st_dem.native_direct_bytes == 0ull);
+
+        // Read back full 1.0 GiB of buf_a from virtualized Zone 2 and verify 0 bit diffs
+        std::vector<vramx::TileTask> ver_tasks;
+        for (uint32_t off = 0u; off < pages_1gb; off += tile_pages) {
+            uint32_t cnt = std::min(tile_pages, pages_1gb - off);
+            ver_tasks.push_back(vramx::TileTask{
+                buf_a.buffer_id, off, cnt, vramx::ACCESS_READ_ONLY,
+                [=, &buf_a](vramx::Runtime& r, uint32_t, void* stream) {
+                    const vramx::VramxPTE* ptes = r.device_pte_table();
+                    const uint8_t* z2 = r.device_zone2_base();
+                    const uint8_t* z1 = r.device_zone1_base();
+                    uint32_t base_vp = buf_a.base_vpage;
+                    uint32_t vo = off;
+                    uint32_t pc = cnt;
+                    uint32_t av = 0u;
+                    uint32_t ez = 0u;
+                    const uint32_t* nat = r.buffer_native_ptr(buf_a);
+                    uint32_t* df = d_fail;
+                    uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                    void* args[] = {&ptes, &z2, &z1, &base_vp, &vo, &pc, &av, &ez, &nat, &df};
+                    r.launch_kernel(user_mod, "t1_verify_read_kernel", blocks, 128u, 0u, stream, args);
+#else
+                    t1_verify_read_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                        ptes, z2, z1, base_vp, vo, pc, av, ez, nat, d_fail);
+#endif
+                }
+            });
+        }
+        rt.submit(ver_tasks);
+
+        // Write 512 random pages into buf_b and flush -> triggers >=90% RAW auto-bypass promotion
+        const uint32_t rand_pages = 512u;
+        std::vector<vramx::TileTask> rand_tasks;
+        rand_tasks.push_back(vramx::TileTask{
+            buf_b.buffer_id, 0u, rand_pages, vramx::ACCESS_WRITE_DISCARD,
+            [=, &buf_b](vramx::Runtime& r, uint32_t, void* stream) {
+                const vramx::VramxPTE* ptes = r.device_pte_table();
+                uint8_t* z1 = r.device_zone1_base();
+                uint32_t base_vp = buf_b.base_vpage;
+                uint32_t vo = 0u;
+                uint32_t pc = rand_pages;
+                uint32_t* nat = r.buffer_native_ptr(buf_b);
+                uint32_t* df = d_fail;
+                uint32_t blocks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                void* args[] = {&ptes, &z1, &base_vp, &vo, &pc, &nat, &df};
+                r.launch_kernel(user_mod, "t3_write_random_kernel", blocks, 128u, 0u, stream, args);
+#else
+                t3_write_random_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                    ptes, z1, base_vp, vo, pc, nat, d_fail);
+#endif
+            }
+        });
+        rt.submit(rand_tasks);
+        rt.flush_zone1();
+        assert(rt.effective_compression_hint(buf_b.buffer_id) == vramx::CompressionHint::UNCOMPRESSED);
+
+        // Explicit UNCOMPRESSED hint also takes effect immediately
+        vramx::buffer<uint32_t> buf_c = rt.alloc_buffer<uint32_t>(
+            16u * vramx::VRAMX_PAGE_WORDS, vramx::BDI_UNSIGNED_U32, vramx::CompressionHint::UNCOMPRESSED);
+        assert(rt.effective_compression_hint(buf_c.buffer_id) == vramx::CompressionHint::UNCOMPRESSED);
+
+        vramx::RuntimeStats st_end = rt.get_stats();
+        uint32_t h_fail = read_and_free_fail_counter(d_fail);
+        assert(h_fail == 0u);
+        assert(st_end.runtime_errors == 0u);
+        assert(st_end.deferred_overflow_errors == 0u);
+        assert(st_end.alloc_stats.double_free_errors == 0u);
+        assert(st_end.alloc_stats.invalid_state_errors == 0u);
+
+        std::printf("[PASS] Test 3: 1.0 GiB RES_NATIVE_DIRECT -> pressure demotion (%lu demoted) -> virtualized read (0 bit diffs) + auto-bypass UNCOMPRESSED\n",
+                    static_cast<unsigned long>(st_end.demotion_count));
 
 #ifdef VRAMX_USE_NVRTC
         rt.unload_cuda_module(user_mod);

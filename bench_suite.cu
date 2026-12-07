@@ -271,16 +271,20 @@ extern "C" __global__ void baseline_hash_u32_kernel(
 // ----------------------------------------------------------------------------
 extern "C" __global__ void vramx_init_stencil_kernel(
         const vramx::VramxPTE* pte_table, uint8_t* zone1_base,
-        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count) {
+        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count,
+        float* native_ptr) {
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
     uint32_t wib = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t gw = blockIdx.x * 4u + wib;
     if (gw >= page_count) return;
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     uint32_t rel_p = vp_off + gw;
-    float* ptr = vramx::page_view<float>::acquire_zone1_write(
-        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base);
+    float* ptr = vramx::page_view<float>::acquire_write(
+        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base,
+        nullptr, nullptr, native_ptr, rel_p);
     if (ptr == nullptr) return;
     for (uint32_t c = 0u; c < 32u; ++c) {
         uint32_t elem = c * 32u + lane;
@@ -300,7 +304,9 @@ extern "C" __global__ void vramx_stencil_7pt_kernel(
         uint32_t out_base_vpage,
         uint32_t nz,
         uint32_t z_start,
-        uint32_t z_count) {
+        uint32_t z_count,
+        const float* in_native_ptr,
+        float* out_native_ptr) {
     // 2 warps/CTA -> 2 * (2*4 KB + 256 B) = 16.5 KB SMEM (3x higher SM occupancy on sm_86)
     __shared__ alignas(16) float smem_a[2][vramx::VRAMX_PAGE_WORDS];
     __shared__ alignas(16) float smem_b[2][vramx::VRAMX_PAGE_WORDS];
@@ -314,7 +320,9 @@ extern "C" __global__ void vramx_stencil_7pt_kernel(
     if (gw >= total_tiles) return;
 
     vramx::WarpTlbEntry* my_tlb = smem_tlb[wib];
-    vramx::warp_tlb_invalidate(my_tlb);
+    if (in_native_ptr == nullptr || out_native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(my_tlb);
+    }
 
     uint32_t rel_z = gw >> 6;
     uint32_t tile_xy = gw & 63u;
@@ -329,34 +337,48 @@ extern "C" __global__ void vramx_stencil_7pt_kernel(
     uint32_t tym = (ty > 0u) ? (ty - 1u) : 0u;
     uint32_t typ = (ty < 7u) ? (ty + 1u) : 7u;
 
-    uint32_t vp_c  = in_base_vpage + z * 64u + ty * 8u + tx;
-    uint32_t vp_zm = in_base_vpage + zm * 64u + ty * 8u + tx;
-    uint32_t vp_zp = in_base_vpage + zp * 64u + ty * 8u + tx;
-    uint32_t vp_xm = in_base_vpage + z * 64u + ty * 8u + txm;
-    uint32_t vp_xp = in_base_vpage + z * 64u + ty * 8u + txp;
-    uint32_t vp_ym = in_base_vpage + z * 64u + tym * 8u + tx;
-    uint32_t vp_yp = in_base_vpage + z * 64u + typ * 8u + tx;
-    uint32_t vp_out = out_base_vpage + z * 64u + ty * 8u + tx;
+    uint32_t pg_c   = z  * 64u + ty  * 8u + tx;
+    uint32_t pg_zm  = zm * 64u + ty  * 8u + tx;
+    uint32_t pg_zp  = zp * 64u + ty  * 8u + tx;
+    uint32_t pg_xm  = z  * 64u + ty  * 8u + txm;
+    uint32_t pg_xp  = z  * 64u + ty  * 8u + txp;
+    uint32_t pg_ym  = z  * 64u + tym * 8u + tx;
+    uint32_t pg_yp  = z  * 64u + typ * 8u + tx;
+    uint32_t pg_out = z  * 64u + ty  * 8u + tx;
 
-    auto v_c = vramx::page_view<float>::acquire_read(my_tlb, pte_table, vp_c, zone2_base, zone1_base, smem_a[wib]);
+    uint32_t vp_c   = in_base_vpage  + pg_c;
+    uint32_t vp_zm  = in_base_vpage  + pg_zm;
+    uint32_t vp_zp  = in_base_vpage  + pg_zp;
+    uint32_t vp_xm  = in_base_vpage  + pg_xm;
+    uint32_t vp_xp  = in_base_vpage  + pg_xp;
+    uint32_t vp_ym  = in_base_vpage  + pg_ym;
+    uint32_t vp_yp  = in_base_vpage  + pg_yp;
+    uint32_t vp_out = out_base_vpage + pg_out;
+
+    auto v_c = vramx::page_view<float>::acquire_read(
+        my_tlb, pte_table, vp_c, zone2_base, zone1_base, smem_a[wib], nullptr, nullptr, in_native_ptr, pg_c);
     if (!v_c.ok) return;
 
     // Fetch XY halo boundary columns/rows into registers using smem_b[wib]
     float halo_xm = 0.0f, halo_xp = 0.0f, halo_ym = 0.0f, halo_yp = 0.0f;
     if (tx > 0u) {
-        auto v_xm = vramx::page_view<float>::acquire_read(my_tlb, pte_table, vp_xm, zone2_base, zone1_base, smem_b[wib]);
+        auto v_xm = vramx::page_view<float>::acquire_read(
+            my_tlb, pte_table, vp_xm, zone2_base, zone1_base, smem_b[wib], nullptr, nullptr, in_native_ptr, pg_xm);
         halo_xm = v_xm[lane * 32u + 31u];
     }
     if (tx < 7u) {
-        auto v_xp = vramx::page_view<float>::acquire_read(my_tlb, pte_table, vp_xp, zone2_base, zone1_base, smem_b[wib]);
+        auto v_xp = vramx::page_view<float>::acquire_read(
+            my_tlb, pte_table, vp_xp, zone2_base, zone1_base, smem_b[wib], nullptr, nullptr, in_native_ptr, pg_xp);
         halo_xp = v_xp[lane * 32u + 0u];
     }
     if (ty > 0u) {
-        auto v_ym = vramx::page_view<float>::acquire_read(my_tlb, pte_table, vp_ym, zone2_base, zone1_base, smem_b[wib]);
+        auto v_ym = vramx::page_view<float>::acquire_read(
+            my_tlb, pte_table, vp_ym, zone2_base, zone1_base, smem_b[wib], nullptr, nullptr, in_native_ptr, pg_ym);
         halo_ym = v_ym[31u * 32u + lane];
     }
     if (ty < 7u) {
-        auto v_yp = vramx::page_view<float>::acquire_read(my_tlb, pte_table, vp_yp, zone2_base, zone1_base, smem_b[wib]);
+        auto v_yp = vramx::page_view<float>::acquire_read(
+            my_tlb, pte_table, vp_yp, zone2_base, zone1_base, smem_b[wib], nullptr, nullptr, in_native_ptr, pg_yp);
         halo_yp = v_yp[0u * 32u + lane];
     }
     __syncwarp(0xFFFFFFFFu);
@@ -376,7 +398,8 @@ extern "C" __global__ void vramx_stencil_7pt_kernel(
     }
     __syncwarp(0xFFFFFFFFu);
 
-    auto v_zm = vramx::page_view<float>::acquire_read(my_tlb, pte_table, vp_zm, zone2_base, zone1_base, smem_a[wib]);
+    auto v_zm = vramx::page_view<float>::acquire_read(
+        my_tlb, pte_table, vp_zm, zone2_base, zone1_base, smem_a[wib], nullptr, nullptr, in_native_ptr, pg_zm);
     if (!v_zm.ok) return;
     for (uint32_t y = 0u; y < 32u; ++y) {
         uint32_t idx = y * 32u + lane;
@@ -384,7 +407,8 @@ extern "C" __global__ void vramx_stencil_7pt_kernel(
     }
     __syncwarp(0xFFFFFFFFu);
 
-    auto v_zp = vramx::page_view<float>::acquire_read(my_tlb, pte_table, vp_zp, zone2_base, zone1_base, smem_a[wib]);
+    auto v_zp = vramx::page_view<float>::acquire_read(
+        my_tlb, pte_table, vp_zp, zone2_base, zone1_base, smem_a[wib], nullptr, nullptr, in_native_ptr, pg_zp);
     if (!v_zp.ok) return;
     for (uint32_t y = 0u; y < 32u; ++y) {
         uint32_t idx = y * 32u + lane;
@@ -393,21 +417,26 @@ extern "C" __global__ void vramx_stencil_7pt_kernel(
     __syncwarp(0xFFFFFFFFu);
 
     vramx::page_view<float>::commit_smem_page(
-        alloc, pte_table, vp_out, smem_out, vramx::BDI_FLOAT_F32, df_queue, epoch, fail_count);
+        alloc, pte_table, vp_out, smem_out, vramx::BDI_FLOAT_F32, df_queue, epoch, fail_count,
+        vramx::CompressionHint::AUTO, out_native_ptr, pg_out);
 }
 
 extern "C" __global__ void vramx_init_radix_kernel(
         const vramx::VramxPTE* pte_table, uint8_t* zone1_base,
-        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count) {
+        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count,
+        uint32_t* native_ptr) {
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
     uint32_t wib = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t gw = blockIdx.x * 4u + wib;
     if (gw >= page_count) return;
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     uint32_t rel_p = vp_off + gw;
-    uint32_t* ptr = vramx::page_view<uint32_t>::acquire_zone1_write(
-        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base);
+    uint32_t* ptr = vramx::page_view<uint32_t>::acquire_write(
+        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base,
+        nullptr, nullptr, native_ptr, rel_p);
     if (ptr == nullptr) return;
     for (uint32_t c = 0u; c < 32u; ++c) {
         uint32_t elem = c * 32u + lane;
@@ -423,7 +452,8 @@ extern "C" __global__ void vramx_radix_hist_kernel(
         uint32_t in_base_vpage,
         uint32_t start_supertile,
         uint32_t num_supertiles,
-        uint32_t* st_hist) {
+        uint32_t* st_hist,
+        const uint32_t* in_native_ptr) {
     __shared__ uint32_t smem_hist[256];
     __shared__ alignas(16) uint32_t smem_pg[4][vramx::VRAMX_PAGE_WORDS];
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
@@ -436,13 +466,17 @@ extern "C" __global__ void vramx_radix_hist_kernel(
     for (uint32_t b = threadIdx.x; b < 256u; b += blockDim.x) {
         smem_hist[b] = 0u;
     }
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (in_native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     __syncthreads();
 
-    uint32_t st_base_page = in_base_vpage + (start_supertile + st) * 256u;
+    uint32_t st_rel_base = (start_supertile + st) * 256u;
+    uint32_t st_base_page = in_base_vpage + st_rel_base;
     for (uint32_t p = wib; p < 256u; p += 4u) {
         auto view = vramx::page_view<uint32_t>::acquire_read(
-            smem_tlb[wib], pte_table, st_base_page + p, zone2_base, zone1_base, smem_pg[wib]);
+            smem_tlb[wib], pte_table, st_base_page + p, zone2_base, zone1_base, smem_pg[wib],
+            nullptr, nullptr, in_native_ptr, st_rel_base + p);
         if (view.ok) {
             for (uint32_t c = 0u; c < 32u; ++c) {
                 uint32_t b = view[c * 32u + lane] & 0xFFu;
@@ -466,7 +500,9 @@ extern "C" __global__ void vramx_radix_scatter_kernel(
         uint32_t out_base_vpage,
         const uint32_t* st_bucket_page_offsets,
         uint32_t start_supertile,
-        uint32_t num_supertiles) {
+        uint32_t num_supertiles,
+        const uint32_t* in_native_ptr,
+        uint32_t* out_native_ptr) {
     __shared__ uint32_t smem_warp_off[4][256];
     __shared__ uint32_t* smem_out_ptrs[256];
     __shared__ alignas(16) uint32_t smem_pg[4][vramx::VRAMX_PAGE_WORDS];
@@ -478,30 +514,36 @@ extern "C" __global__ void vramx_radix_scatter_kernel(
     uint32_t wib = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
 
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (in_native_ptr == nullptr || out_native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     for (uint32_t b = lane; b < 256u; b += 32u) {
         smem_warp_off[wib][b] = 0u;
     }
 
     const uint32_t* st_offs = st_bucket_page_offsets + (start_supertile + st) * 256u;
-    // Resolve all 256 disjoint destination Zone 1 page pointers concurrently across the 4 warps
+    // Resolve all 256 disjoint destination Zone 1 / native page pointers concurrently across the 4 warps
     for (uint32_t b = wib * 64u; b < (wib + 1u) * 64u; ++b) {
-        uint32_t dst_vp = out_base_vpage + st_offs[b];
-        uint32_t* dst_p = vramx::page_view<uint32_t>::acquire_zone1_write(
-            smem_tlb[wib], pte_table, dst_vp, zone1_base);
+        uint32_t out_rel_p = st_offs[b];
+        uint32_t dst_vp = out_base_vpage + out_rel_p;
+        uint32_t* dst_p = vramx::page_view<uint32_t>::acquire_write(
+            smem_tlb[wib], pte_table, dst_vp, zone1_base,
+            nullptr, nullptr, out_native_ptr, out_rel_p);
         if (lane == 0u) {
             smem_out_ptrs[b] = dst_p;
         }
     }
 
-    uint32_t st_base_page = in_base_vpage + (start_supertile + st) * 256u;
+    uint32_t st_rel_base = (start_supertile + st) * 256u;
+    uint32_t st_base_page = in_base_vpage + st_rel_base;
     uint32_t p_begin = wib * 64u;
     uint32_t p_end = p_begin + 64u;
 
     // Pass 1: Per-warp 256-bin sub-counts across 64 disjoint input pages per warp
     for (uint32_t p = p_begin; p < p_end; ++p) {
         auto view = vramx::page_view<uint32_t>::acquire_read(
-            smem_tlb[wib], pte_table, st_base_page + p, zone2_base, zone1_base, smem_pg[wib]);
+            smem_tlb[wib], pte_table, st_base_page + p, zone2_base, zone1_base, smem_pg[wib],
+            nullptr, nullptr, in_native_ptr, st_rel_base + p);
         if (!view.ok) continue;
         for (uint32_t c = 0u; c < 32u; ++c) {
             uint32_t k = view[c * 32u + lane];
@@ -525,7 +567,8 @@ extern "C" __global__ void vramx_radix_scatter_kernel(
     // Pass 2: All 4 warps scatter concurrently into disjoint Zone 1 bucket slices
     for (uint32_t p = p_begin; p < p_end; ++p) {
         auto view = vramx::page_view<uint32_t>::acquire_read(
-            smem_tlb[wib], pte_table, st_base_page + p, zone2_base, zone1_base, smem_pg[wib]);
+            smem_tlb[wib], pte_table, st_base_page + p, zone2_base, zone1_base, smem_pg[wib],
+            nullptr, nullptr, in_native_ptr, st_rel_base + p);
         if (!view.ok) continue;
 
         for (uint32_t c = 0u; c < 32u; ++c) {
@@ -551,16 +594,20 @@ extern "C" __global__ void vramx_radix_scatter_kernel(
 
 extern "C" __global__ void vramx_init_graph_props_kernel(
         const vramx::VramxPTE* pte_table, uint8_t* zone1_base,
-        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count) {
+        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count,
+        float* native_ptr) {
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
     uint32_t wib = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t gw = blockIdx.x * 4u + wib;
     if (gw >= page_count) return;
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     uint32_t rel_p = vp_off + gw;
-    float* ptr = vramx::page_view<float>::acquire_zone1_write(
-        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base);
+    float* ptr = vramx::page_view<float>::acquire_write(
+        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base,
+        nullptr, nullptr, native_ptr, rel_p);
     if (ptr == nullptr) return;
     for (uint32_t c = 0u; c < 32u; ++c) {
         uint32_t elem = c * 32u + lane;
@@ -614,16 +661,20 @@ extern "C" __global__ void vramx_graph_bucketed_gather_kernel(
 
 extern "C" __global__ void vramx_init_incomp_kernel(
         const vramx::VramxPTE* pte_table, uint8_t* zone1_base,
-        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count) {
+        uint32_t base_vpage, uint32_t vp_off, uint32_t page_count,
+        uint32_t* native_ptr) {
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
     uint32_t wib = threadIdx.x >> 5;
     uint32_t lane = threadIdx.x & 31u;
     uint32_t gw = blockIdx.x * 4u + wib;
     if (gw >= page_count) return;
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     uint32_t rel_p = vp_off + gw;
-    uint32_t* ptr = vramx::page_view<uint32_t>::acquire_zone1_write(
-        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base);
+    uint32_t* ptr = vramx::page_view<uint32_t>::acquire_write(
+        smem_tlb[wib], pte_table, base_vpage + rel_p, zone1_base,
+        nullptr, nullptr, native_ptr, rel_p);
     if (ptr == nullptr) return;
     for (uint32_t c = 0u; c < 32u; ++c) {
         uint32_t elem = c * 32u + lane;
@@ -638,7 +689,9 @@ extern "C" __global__ void vramx_incomp_transform_kernel(
         uint32_t in_base_vpage,
         uint32_t out_base_vpage,
         uint32_t vp_off,
-        uint32_t page_count) {
+        uint32_t page_count,
+        const uint32_t* in_native_ptr,
+        uint32_t* out_native_ptr) {
     __shared__ alignas(16) uint32_t smem_in[4][vramx::VRAMX_PAGE_WORDS];
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
     uint32_t wib = threadIdx.x >> 5;
@@ -646,12 +699,16 @@ extern "C" __global__ void vramx_incomp_transform_kernel(
     uint32_t gw = blockIdx.x * 4u + wib;
     if (gw >= page_count) return;
 
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (in_native_ptr == nullptr || out_native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     uint32_t rel_p = vp_off + gw;
     auto v_in = vramx::page_view<uint32_t>::acquire_read(
-        smem_tlb[wib], pte_table, in_base_vpage + rel_p, zone2_base, zone1_base, smem_in[wib]);
-    uint32_t* out_ptr = vramx::page_view<uint32_t>::acquire_zone1_write(
-        smem_tlb[wib], pte_table, out_base_vpage + rel_p, zone1_base);
+        smem_tlb[wib], pte_table, in_base_vpage + rel_p, zone2_base, zone1_base, smem_in[wib],
+        nullptr, nullptr, in_native_ptr, rel_p);
+    uint32_t* out_ptr = vramx::page_view<uint32_t>::acquire_write(
+        smem_tlb[wib], pte_table, out_base_vpage + rel_p, zone1_base,
+        nullptr, nullptr, out_native_ptr, rel_p);
     if (!v_in.ok || out_ptr == nullptr) return;
 
     for (uint32_t c = 0u; c < 32u; ++c) {
@@ -667,6 +724,7 @@ extern "C" __global__ void vramx_hash_u32_kernel(
         uint32_t base_vpage,
         uint32_t vp_off,
         uint32_t page_count,
+        const uint32_t* native_ptr,
         uint64_t* out_hash) {
     __shared__ alignas(16) uint32_t smem_in[4][vramx::VRAMX_PAGE_WORDS];
     __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
@@ -675,10 +733,13 @@ extern "C" __global__ void vramx_hash_u32_kernel(
     uint32_t gw = blockIdx.x * 4u + wib;
     if (gw >= page_count) return;
 
-    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    if (native_ptr == nullptr) {
+        vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    }
     uint32_t rel_p = vp_off + gw;
     auto view = vramx::page_view<uint32_t>::acquire_read(
-        smem_tlb[wib], pte_table, base_vpage + rel_p, zone2_base, zone1_base, smem_in[wib]);
+        smem_tlb[wib], pte_table, base_vpage + rel_p, zone2_base, zone1_base, smem_in[wib],
+        nullptr, nullptr, native_ptr, rel_p);
     if (!view.ok) return;
 
     uint64_t acc = 0ull;
@@ -1038,14 +1099,15 @@ static uint64_t hash_vramx_buffer(
                 uint32_t bv = base_vpage;
                 uint32_t vo = off;
                 uint32_t pc = cnt;
+                const uint32_t* nat = reinterpret_cast<const uint32_t*>(r.device_native_ptr(buf_id));
                 uint64_t* dh = d_hash;
                 uint32_t blocks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                void* args[] = {&ptes, &z2, &z1, &bv, &vo, &pc, &dh};
+                void* args[] = {&ptes, &z2, &z1, &bv, &vo, &pc, &nat, &dh};
                 r.launch_kernel(user_mod, "vramx_hash_u32_kernel", blocks, 128u, 0u, stream, args);
 #else
                 vramx_hash_u32_kernel<<<blocks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                    ptes, z2, z1, bv, vo, pc, dh);
+                    ptes, z2, z1, bv, vo, pc, nat, dh);
 #endif
             }
         });
@@ -1068,6 +1130,8 @@ struct BenchRow {
     std::string workload;
     double virtual_gib = 0.0;
     double ratio = 0.0;
+    bool used_native = false;
+    double native_mib = 0.0;
     double peak_z2_mib = 0.0;
     double host_spill_mib = 0.0;
     double native_ms = -1.0;
@@ -1076,9 +1140,10 @@ struct BenchRow {
     double vramx_ms = -1.0;
 };
 
-static double calc_zone2_used_mib(const vramx::RuntimeConfig& cfg, const vramx::RuntimeStats& st) {
-    uint32_t used_ss = (cfg.zone2_superslabs > st.free_zone2_superslabs)
-                           ? (cfg.zone2_superslabs - st.free_zone2_superslabs)
+static double calc_zone2_used_mib(const vramx::RuntimeStats& st) {
+    if (!st.virtualized_active) return 0.0;
+    uint32_t used_ss = (st.zone2_total_superslabs > st.free_zone2_superslabs)
+                           ? (st.zone2_total_superslabs - st.free_zone2_superslabs)
                            : 0u;
     return static_cast<double>(used_ss) * 0.25; // 256 KiB per super-slab = 0.25 MiB
 }
@@ -1193,13 +1258,14 @@ static BenchRow run_stencil_bench(const std::string& src_dir, double virtual_gib
                     const vramx::VramxPTE* ptes = r.device_pte_table();
                     uint8_t* z1 = r.device_zone1_base();
                     uint32_t bv = g_in.base_vpage, vo = off, pc = cnt;
+                    float* nat = r.buffer_native_ptr(g_in);
                     uint32_t blks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z1, &bv, &vo, &pc};
+                    void* args[] = {&ptes, &z1, &bv, &vo, &pc, &nat};
                     r.launch_kernel(user_mod, "vramx_init_stencil_kernel", blks, 128u, 0u, stream, args);
 #else
                     vramx_init_stencil_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z1, bv, vo, pc);
+                        ptes, z1, bv, vo, pc, nat);
 #endif
                 }
             });
@@ -1226,13 +1292,15 @@ static BenchRow run_stencil_bench(const std::string& src_dir, double virtual_gib
                     uint32_t* fc = r.device_fail_counter();
                     uint32_t in_bv = g_in.base_vpage, out_bv = g_out.base_vpage;
                     uint32_t n_z = nz, zs = z0, zcnt = zc;
+                    const float* in_nat = r.buffer_native_ptr(g_in);
+                    float* out_nat = r.buffer_native_ptr(g_out);
                     uint32_t blks = (zc * 64u + 1u) / 2u; // 2 warps = 64 threads
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&alloc, &ptes, &z1, &dfq, &ep, &fc, &in_bv, &out_bv, &n_z, &zs, &zcnt};
+                    void* args[] = {&alloc, &ptes, &z1, &dfq, &ep, &fc, &in_bv, &out_bv, &n_z, &zs, &zcnt, &in_nat, &out_nat};
                     r.launch_kernel(user_mod, "vramx_stencil_7pt_kernel", blks, 64u, 0u, stream, args);
 #else
                     vramx_stencil_7pt_kernel<<<blks, 64u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        alloc, ptes, z1, dfq, ep, fc, in_bv, out_bv, n_z, zs, zcnt);
+                        alloc, ptes, z1, dfq, ep, fc, in_bv, out_bv, n_z, zs, zcnt, in_nat, out_nat);
 #endif
                 },
                 {vramx::TileSpan{g_in.buffer_id, iz0 * 64u, (iz1 - iz0) * 64u, vramx::ACCESS_READ_ONLY}}
@@ -1245,9 +1313,11 @@ static BenchRow run_stencil_bench(const std::string& src_dir, double virtual_gib
 
         vramx::RuntimeStats st = rt.get_stats();
         assert(st.runtime_errors == 0u);
-        row.peak_z2_mib = calc_zone2_used_mib(cfg, st);
+        row.used_native = !st.virtualized_active;
+        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
+        row.peak_z2_mib = calc_zone2_used_mib(st);
         row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.peak_z2_mib + row.host_spill_mib;
+        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
         row.ratio = (total_phys_mib > 0.0) ? ((virtual_gib * 1024.0) / total_phys_mib) : 1.0;
 
         uint64_t vx_hash = hash_vramx_buffer(rt, user_mod, g_out.buffer_id, g_out.base_vpage, g_out.num_pages);
@@ -1419,13 +1489,14 @@ static BenchRow run_radix_bench(const std::string& src_dir, double virtual_gib) 
                     const vramx::VramxPTE* ptes = r.device_pte_table();
                     uint8_t* z1 = r.device_zone1_base();
                     uint32_t bv = k_in.base_vpage, vo = off, pc = cnt;
+                    uint32_t* nat = r.buffer_native_ptr(k_in);
                     uint32_t blks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z1, &bv, &vo, &pc};
+                    void* args[] = {&ptes, &z1, &bv, &vo, &pc, &nat};
                     r.launch_kernel(user_mod, "vramx_init_radix_kernel", blks, 128u, 0u, stream, args);
 #else
                     vramx_init_radix_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z1, bv, vo, pc);
+                        ptes, z1, bv, vo, pc, nat);
 #endif
                 }
             });
@@ -1447,12 +1518,13 @@ static BenchRow run_radix_bench(const std::string& src_dir, double virtual_gib) 
                     const uint8_t* z1 = r.device_zone1_base();
                     uint32_t ib = k_in.base_vpage, s0 = st0, sc = stc;
                     uint32_t* dh = d_hist;
+                    const uint32_t* in_nat = r.buffer_native_ptr(k_in);
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z2, &z1, &ib, &s0, &sc, &dh};
+                    void* args[] = {&ptes, &z2, &z1, &ib, &s0, &sc, &dh, &in_nat};
                     r.launch_kernel(user_mod, "vramx_radix_hist_kernel", sc, 128u, 0u, stream, args);
 #else
                     vramx_radix_hist_kernel<<<sc, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z2, z1, ib, s0, sc, dh);
+                        ptes, z2, z1, ib, s0, sc, dh, in_nat);
 #endif
                 }
             });
@@ -1506,12 +1578,14 @@ static BenchRow run_radix_bench(const std::string& src_dir, double virtual_gib) 
                     uint8_t* z1 = r.device_zone1_base();
                     uint32_t ib = k_in.base_vpage, ob = k_out.base_vpage, s0 = st0, sc = stc;
                     const uint32_t* doffs = d_offs;
+                    const uint32_t* in_nat = r.buffer_native_ptr(k_in);
+                    uint32_t* out_nat = r.buffer_native_ptr(k_out);
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z2, &z1, &ib, &ob, &doffs, &s0, &sc};
+                    void* args[] = {&ptes, &z2, &z1, &ib, &ob, &doffs, &s0, &sc, &in_nat, &out_nat};
                     r.launch_kernel(user_mod, "vramx_radix_scatter_kernel", sc, 128u, 0u, stream, args);
 #else
                     vramx_radix_scatter_kernel<<<sc, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z2, z1, ib, ob, doffs, s0, sc);
+                        ptes, z2, z1, ib, ob, doffs, s0, sc, in_nat, out_nat);
 #endif
                 },
                 std::move(out_spans)
@@ -1522,9 +1596,11 @@ static BenchRow run_radix_bench(const std::string& src_dir, double virtual_gib) 
         row.vramx_ms = elapsed_ms(t0);
 
         vramx::RuntimeStats st = rt.get_stats();
-        row.peak_z2_mib = calc_zone2_used_mib(cfg, st);
+        row.used_native = !st.virtualized_active;
+        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
+        row.peak_z2_mib = calc_zone2_used_mib(st);
         row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.peak_z2_mib + row.host_spill_mib;
+        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
         row.ratio = (total_phys_mib > 0.0) ? ((virtual_gib * 1024.0) / total_phys_mib) : 1.0;
 
         uint64_t vx_hash = hash_vramx_buffer(rt, user_mod, k_out.buffer_id, k_out.base_vpage, k_out.num_pages);
@@ -1662,13 +1738,14 @@ static BenchRow run_graph_bench(const std::string& src_dir, double virtual_gib) 
                     const vramx::VramxPTE* ptes = r.device_pte_table();
                     uint8_t* z1 = r.device_zone1_base();
                     uint32_t bv = props.base_vpage, vo = off, pc = cnt;
+                    float* nat = r.buffer_native_ptr(props);
                     uint32_t blks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z1, &bv, &vo, &pc};
+                    void* args[] = {&ptes, &z1, &bv, &vo, &pc, &nat};
                     r.launch_kernel(user_mod, "vramx_init_graph_props_kernel", blks, 128u, 0u, stream, args);
 #else
                     vramx_init_graph_props_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z1, bv, vo, pc);
+                        ptes, z1, bv, vo, pc, nat);
 #endif
                 }
             });
@@ -1676,16 +1753,19 @@ static BenchRow run_graph_bench(const std::string& src_dir, double virtual_gib) 
         rt.submit(init_tasks);
         rt.flush_zone1();
 
+        const bool use_native_gather = rt.is_buffer_native_direct(props.buffer_id);
 #ifdef VRAMX_USE_NVRTC
         CUdeviceptr dp_off = 0, dp_tgt = 0, dp_eid = 0, dp_out = 0, dp_hits = 0, dp_miss = 0;
-        CHECK_CU_B(cuMemAlloc(&dp_off, (props_pages + 1ull) * 4ull));
         CHECK_CU_B(cuMemAlloc(&dp_tgt, static_cast<size_t>(num_edges) * 4ull));
-        CHECK_CU_B(cuMemAlloc(&dp_eid, static_cast<size_t>(num_edges) * 4ull));
         CHECK_CU_B(cuMemAlloc(&dp_out, static_cast<size_t>(num_edges) * 4ull));
-        CHECK_CU_B(cuMemAlloc(&dp_hits, 4ull));
-        CHECK_CU_B(cuMemAlloc(&dp_miss, 4ull));
-        CHECK_CU_B(cuMemsetD8(dp_hits, 0, 4ull));
-        CHECK_CU_B(cuMemsetD8(dp_miss, 0, 4ull));
+        if (!use_native_gather) {
+            CHECK_CU_B(cuMemAlloc(&dp_off, (props_pages + 1ull) * 4ull));
+            CHECK_CU_B(cuMemAlloc(&dp_eid, static_cast<size_t>(num_edges) * 4ull));
+            CHECK_CU_B(cuMemAlloc(&dp_hits, 4ull));
+            CHECK_CU_B(cuMemAlloc(&dp_miss, 4ull));
+            CHECK_CU_B(cuMemsetD8(dp_hits, 0, 4ull));
+            CHECK_CU_B(cuMemsetD8(dp_miss, 0, 4ull));
+        }
         uint32_t* d_off = reinterpret_cast<uint32_t*>(dp_off);
         uint32_t* d_tgt = reinterpret_cast<uint32_t*>(dp_tgt);
         uint32_t* d_eid = reinterpret_cast<uint32_t*>(dp_eid);
@@ -1695,78 +1775,113 @@ static BenchRow run_graph_bench(const std::string& src_dir, double virtual_gib) 
 #else
         uint32_t *d_off = nullptr, *d_tgt = nullptr, *d_eid = nullptr, *d_hits = nullptr, *d_miss = nullptr;
         float* d_out = nullptr;
-        CHECK_RT_B(cudaMalloc(&d_off, (props_pages + 1ull) * 4ull));
         CHECK_RT_B(cudaMalloc(&d_tgt, static_cast<size_t>(num_edges) * 4ull));
-        CHECK_RT_B(cudaMalloc(&d_eid, static_cast<size_t>(num_edges) * 4ull));
         CHECK_RT_B(cudaMalloc(&d_out, static_cast<size_t>(num_edges) * 4ull));
-        CHECK_RT_B(cudaMalloc(&d_hits, 4ull));
-        CHECK_RT_B(cudaMalloc(&d_miss, 4ull));
-        CHECK_RT_B(cudaMemset(d_hits, 0, 4ull));
-        CHECK_RT_B(cudaMemset(d_miss, 0, 4ull));
+        if (!use_native_gather) {
+            CHECK_RT_B(cudaMalloc(&d_off, (props_pages + 1ull) * 4ull));
+            CHECK_RT_B(cudaMalloc(&d_eid, static_cast<size_t>(num_edges) * 4ull));
+            CHECK_RT_B(cudaMalloc(&d_hits, 4ull));
+            CHECK_RT_B(cudaMalloc(&d_miss, 4ull));
+            CHECK_RT_B(cudaMemset(d_hits, 0, 4ull));
+            CHECK_RT_B(cudaMemset(d_miss, 0, 4ull));
+        }
 #endif
 
-        // Timed Two-Phase Execution: Phase 1 frontier bucketing by (target >> 10) + Phase 2 gather
+        if (use_native_gather) {
+#ifdef VRAMX_USE_NVRTC
+            CHECK_CU_B(cuMemcpyHtoD(dp_tgt, h_targets.data(), h_targets.size() * 4ull));
+#else
+            CHECK_RT_B(cudaMemcpy(d_tgt, h_targets.data(), h_targets.size() * 4ull, cudaMemcpyHostToDevice));
+#endif
+        }
+
         auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint32_t> page_offs(props_pages + 1u, 0u);
-        for (uint32_t e = 0u; e < num_edges; ++e) {
-            page_offs[(h_targets[e] >> 10) + 1u]++;
-        }
-        for (uint32_t p = 1u; p <= props_pages; ++p) {
-            page_offs[p] += page_offs[p - 1u];
-        }
-        std::vector<uint32_t> write_pos = page_offs;
-        std::vector<uint32_t> b_targets(num_edges);
-        std::vector<uint32_t> b_eids(num_edges);
-        for (uint32_t e = 0u; e < num_edges; ++e) {
-            uint32_t pg = h_targets[e] >> 10;
-            uint32_t pos = write_pos[pg]++;
-            b_targets[pos] = h_targets[e];
-            b_eids[pos] = e;
-        }
-#ifdef VRAMX_USE_NVRTC
-        CHECK_CU_B(cuMemcpyHtoD(dp_off, page_offs.data(), page_offs.size() * 4ull));
-        CHECK_CU_B(cuMemcpyHtoD(dp_tgt, b_targets.data(), b_targets.size() * 4ull));
-        CHECK_CU_B(cuMemcpyHtoD(dp_eid, b_eids.data(), b_eids.size() * 4ull));
-#else
-        CHECK_RT_B(cudaMemcpy(d_off, page_offs.data(), page_offs.size() * 4ull, cudaMemcpyHostToDevice));
-        CHECK_RT_B(cudaMemcpy(d_tgt, b_targets.data(), b_targets.size() * 4ull, cudaMemcpyHostToDevice));
-        CHECK_RT_B(cudaMemcpy(d_eid, b_eids.data(), b_eids.size() * 4ull, cudaMemcpyHostToDevice));
-#endif
-
-        // Phase 2: TileTask per 2,048 props pages (decompressed once per touched 4 KB page into SMEM)
-        std::vector<vramx::TileTask> graph_tasks;
-        const uint32_t pg_step = 2048u;
-        for (uint32_t p0 = 0u; p0 < props_pages; p0 += pg_step) {
-            uint32_t pc = std::min(pg_step, props_pages - p0);
-            graph_tasks.push_back(vramx::TileTask{
-                props.buffer_id, p0, pc, vramx::ACCESS_READ_ONLY,
+        if (use_native_gather) {
+            std::vector<vramx::TileTask> native_tasks;
+            native_tasks.push_back(vramx::TileTask{
+                props.buffer_id, 0u, props_pages, vramx::ACCESS_READ_ONLY,
                 [=](vramx::Runtime& r, uint32_t, void* stream) {
-                    const vramx::VramxPTE* ptes = r.device_pte_table();
-                    const uint8_t* z2 = r.device_zone2_base();
-                    const uint8_t* z1 = r.device_zone1_base();
-                    uint32_t pb = props.base_vpage, sp = p0, np = pc;
-                    const uint32_t *po = d_off, *bt = d_tgt, *be = d_eid;
+                    const float* p_nat = r.buffer_native_ptr(props);
+                    const uint32_t* dt = d_tgt;
                     float* do_ptr = d_out;
-                    uint32_t *dh = d_hits, *dm = d_miss;
-                    uint32_t blks = (np + 3u) / 4u;
+                    uint32_t ne = num_edges;
+                    uint32_t blks = (ne + 255u) / 256u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z2, &z1, &pb, &sp, &np, &po, &bt, &be, &do_ptr, &dh, &dm};
-                    r.launch_kernel(user_mod, "vramx_graph_bucketed_gather_kernel", blks, 128u, 0u, stream, args);
+                    void* args[] = {&p_nat, &dt, &do_ptr, &ne};
+                    r.launch_kernel(user_mod, "baseline_graph_gather_kernel", blks, 256u, 0u, stream, args);
 #else
-                    vramx_graph_bucketed_gather_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z2, z1, pb, sp, np, po, bt, be, do_ptr, dh, dm);
+                    baseline_graph_gather_kernel<<<blks, 256u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                        p_nat, dt, do_ptr, ne);
 #endif
                 }
             });
+            rt.submit(native_tasks);
+            rt.synchronize();
+        } else {
+            // Timed Two-Phase Execution: Phase 1 frontier bucketing by (target >> 10) + Phase 2 gather
+            std::vector<uint32_t> page_offs(props_pages + 1u, 0u);
+            for (uint32_t e = 0u; e < num_edges; ++e) {
+                page_offs[(h_targets[e] >> 10) + 1u]++;
+            }
+            for (uint32_t p = 1u; p <= props_pages; ++p) {
+                page_offs[p] += page_offs[p - 1u];
+            }
+            std::vector<uint32_t> write_pos = page_offs;
+            std::vector<uint32_t> b_targets(num_edges);
+            std::vector<uint32_t> b_eids(num_edges);
+            for (uint32_t e = 0u; e < num_edges; ++e) {
+                uint32_t pg = h_targets[e] >> 10;
+                uint32_t pos = write_pos[pg]++;
+                b_targets[pos] = h_targets[e];
+                b_eids[pos] = e;
+            }
+#ifdef VRAMX_USE_NVRTC
+            CHECK_CU_B(cuMemcpyHtoD(dp_off, page_offs.data(), page_offs.size() * 4ull));
+            CHECK_CU_B(cuMemcpyHtoD(dp_tgt, b_targets.data(), b_targets.size() * 4ull));
+            CHECK_CU_B(cuMemcpyHtoD(dp_eid, b_eids.data(), b_eids.size() * 4ull));
+#else
+            CHECK_RT_B(cudaMemcpy(d_off, page_offs.data(), page_offs.size() * 4ull, cudaMemcpyHostToDevice));
+            CHECK_RT_B(cudaMemcpy(d_tgt, b_targets.data(), b_targets.size() * 4ull, cudaMemcpyHostToDevice));
+            CHECK_RT_B(cudaMemcpy(d_eid, b_eids.data(), b_eids.size() * 4ull, cudaMemcpyHostToDevice));
+#endif
+
+            // Phase 2: TileTask per 2,048 props pages (decompressed once per touched 4 KB page into SMEM)
+            std::vector<vramx::TileTask> graph_tasks;
+            const uint32_t pg_step = 2048u;
+            for (uint32_t p0 = 0u; p0 < props_pages; p0 += pg_step) {
+                uint32_t pc = std::min(pg_step, props_pages - p0);
+                graph_tasks.push_back(vramx::TileTask{
+                    props.buffer_id, p0, pc, vramx::ACCESS_READ_ONLY,
+                    [=](vramx::Runtime& r, uint32_t, void* stream) {
+                        const vramx::VramxPTE* ptes = r.device_pte_table();
+                        const uint8_t* z2 = r.device_zone2_base();
+                        const uint8_t* z1 = r.device_zone1_base();
+                        uint32_t pb = props.base_vpage, sp = p0, np = pc;
+                        const uint32_t *po = d_off, *bt = d_tgt, *be = d_eid;
+                        float* do_ptr = d_out;
+                        uint32_t *dh = d_hits, *dm = d_miss;
+                        uint32_t blks = (np + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                        void* args[] = {&ptes, &z2, &z1, &pb, &sp, &np, &po, &bt, &be, &do_ptr, &dh, &dm};
+                        r.launch_kernel(user_mod, "vramx_graph_bucketed_gather_kernel", blks, 128u, 0u, stream, args);
+#else
+                        vramx_graph_bucketed_gather_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                            ptes, z2, z1, pb, sp, np, po, bt, be, do_ptr, dh, dm);
+#endif
+                    }
+                });
+            }
+            rt.submit(graph_tasks);
+            rt.synchronize();
         }
-        rt.submit(graph_tasks);
-        rt.synchronize();
         row.vramx_ms = elapsed_ms(t0);
 
         vramx::RuntimeStats st = rt.get_stats();
-        row.peak_z2_mib = calc_zone2_used_mib(cfg, st);
+        row.used_native = !st.virtualized_active;
+        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
+        row.peak_z2_mib = calc_zone2_used_mib(st);
         row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.peak_z2_mib + row.host_spill_mib;
+        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
         row.ratio = (total_phys_mib > 0.0) ? ((static_cast<double>(props_bytes) / (1024.0 * 1024.0)) / total_phys_mib) : 1.0;
 
         // Hash check on out_vals
@@ -1782,12 +1897,12 @@ static BenchRow run_graph_bench(const std::string& src_dir, double virtual_gib) 
         uint64_t vx_hash = 0ull;
         CHECK_CU_B(cuMemcpyDtoH(&vx_hash, dp_h, 8ull));
         CHECK_CU_B(cuMemFree(dp_h));
-        CHECK_CU_B(cuMemFree(dp_off));
+        if (dp_off) CHECK_CU_B(cuMemFree(dp_off));
         CHECK_CU_B(cuMemFree(dp_tgt));
-        CHECK_CU_B(cuMemFree(dp_eid));
+        if (dp_eid) CHECK_CU_B(cuMemFree(dp_eid));
         CHECK_CU_B(cuMemFree(dp_out));
-        CHECK_CU_B(cuMemFree(dp_hits));
-        CHECK_CU_B(cuMemFree(dp_miss));
+        if (dp_hits) CHECK_CU_B(cuMemFree(dp_hits));
+        if (dp_miss) CHECK_CU_B(cuMemFree(dp_miss));
         rt.unload_cuda_module(user_mod);
 #else
         uint64_t* dh_out = nullptr;
@@ -1815,9 +1930,12 @@ static BenchRow run_graph_bench(const std::string& src_dir, double virtual_gib) 
 // ============================================================================
 // Workload 4: Incompressible Crossover Check (2.0 GiB & 3.0 GiB Random)
 // ============================================================================
-static BenchRow run_incomp_crossover_bench(const std::string& src_dir, double virtual_gib) {
+static BenchRow run_incomp_crossover_bench(
+        const std::string& src_dir,
+        double virtual_gib,
+        bool force_virtualized = false) {
     BenchRow row{};
-    row.workload = "Incomp. Random Cross";
+    row.workload = force_virtualized ? "Incomp. Forced-Virt" : "Incomp. Random Cross";
     row.virtual_gib = virtual_gib;
 
     uint32_t pages_per_buf = static_cast<uint32_t>(std::llround(virtual_gib * 131072.0));
@@ -1885,9 +2003,10 @@ static BenchRow run_incomp_crossover_bench(const std::string& src_dir, double vi
         env.shutdown();
     }
 
-    // Mode 3: libvramx (1.0x CODEC_RAW_4KB fallback -> shows 2.4-3.6 GiB crossover)
+    // Mode 3: libvramx (RES_NATIVE_DIRECT fast path when fitting in VRAM; forced-virt tests early-abort + auto-bypass)
     {
         vramx::RuntimeConfig cfg = make_safe_rtx2050_config(src_dir);
+        cfg.enable_native_fast_path = !force_virtualized;
         vramx::Runtime rt;
         rt.init(cfg);
 #ifdef VRAMX_USE_NVRTC
@@ -1908,13 +2027,14 @@ static BenchRow run_incomp_crossover_bench(const std::string& src_dir, double vi
                     const vramx::VramxPTE* ptes = r.device_pte_table();
                     uint8_t* z1 = r.device_zone1_base();
                     uint32_t bv = b_in.base_vpage, vo = off, pc = cnt;
+                    uint32_t* nat = r.buffer_native_ptr(b_in);
                     uint32_t blks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z1, &bv, &vo, &pc};
+                    void* args[] = {&ptes, &z1, &bv, &vo, &pc, &nat};
                     r.launch_kernel(user_mod, "vramx_init_incomp_kernel", blks, 128u, 0u, stream, args);
 #else
                     vramx_init_incomp_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z1, bv, vo, pc);
+                        ptes, z1, bv, vo, pc, nat);
 #endif
                 }
             });
@@ -1933,13 +2053,15 @@ static BenchRow run_incomp_crossover_bench(const std::string& src_dir, double vi
                     const uint8_t* z2 = r.device_zone2_base();
                     uint8_t* z1 = r.device_zone1_base();
                     uint32_t ib = b_in.base_vpage, ob = b_out.base_vpage, vo = off, pc = cnt;
+                    const uint32_t* in_nat = r.buffer_native_ptr(b_in);
+                    uint32_t* out_nat = r.buffer_native_ptr(b_out);
                     uint32_t blks = (pc + 3u) / 4u;
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&ptes, &z2, &z1, &ib, &ob, &vo, &pc};
+                    void* args[] = {&ptes, &z2, &z1, &ib, &ob, &vo, &pc, &in_nat, &out_nat};
                     r.launch_kernel(user_mod, "vramx_incomp_transform_kernel", blks, 128u, 0u, stream, args);
 #else
                     vramx_incomp_transform_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        ptes, z2, z1, ib, ob, vo, pc);
+                        ptes, z2, z1, ib, ob, vo, pc, in_nat, out_nat);
 #endif
                 },
                 {vramx::TileSpan{b_in.buffer_id, off, cnt, vramx::ACCESS_READ_ONLY}}
@@ -1950,9 +2072,11 @@ static BenchRow run_incomp_crossover_bench(const std::string& src_dir, double vi
         row.vramx_ms = elapsed_ms(t0);
 
         vramx::RuntimeStats st = rt.get_stats();
-        row.peak_z2_mib = calc_zone2_used_mib(cfg, st);
+        row.used_native = !st.virtualized_active;
+        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
+        row.peak_z2_mib = calc_zone2_used_mib(st);
         row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.peak_z2_mib + row.host_spill_mib;
+        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
         row.ratio = (total_phys_mib > 0.0) ? ((virtual_gib * 1024.0) / total_phys_mib) : 1.0;
 
         uint64_t vx_hash = hash_vramx_buffer(rt, user_mod, b_out.buffer_id, b_out.base_vpage, b_out.num_pages);
@@ -1967,11 +2091,11 @@ static BenchRow run_incomp_crossover_bench(const std::string& src_dir, double vi
 }
 
 static void print_table(const std::vector<BenchRow>& rows) {
-    std::printf("\n========================================================================================================================================\n");
-    std::printf("%-22s | %7s | %6s | %11s | %11s | %10s | %11s | %11s | %10s | %10s\n",
-                "Workload", "VirtGiB", "Ratio", "Zone2 MiB", "Host MiB",
+    std::printf("\n=================================================================================================================================================\n");
+    std::printf("%-22s | %4s | %7s | %6s | %11s | %11s | %10s | %11s | %11s | %10s | %10s\n",
+                "Workload", "Path", "VirtGiB", "Ratio", "Nat/Z2 MiB", "Host MiB",
                 "Native ms", "UM-Def ms", "UM-Pref ms", "libvramx", "vs UM-Pref");
-    std::printf("-----------------------+---------+--------+-------------+-------------+------------+-------------+-------------+------------+-----------\n");
+    std::printf("-----------------------+------+---------+--------+-------------+-------------+------------+-------------+-------------+------------+-----------\n");
     for (const BenchRow& r : rows) {
         char nat_buf[24], um_d_buf[24], um_p_buf[24], spd_buf[24];
         if (r.native_ms >= 0.0) std::snprintf(nat_buf, sizeof(nat_buf), "%10.1f", r.native_ms);
@@ -1980,24 +2104,43 @@ static void print_table(const std::vector<BenchRow>& rows) {
         std::snprintf(um_p_buf, sizeof(um_p_buf), "%11.1f", r.um_prefetch_ms);
         double spd = r.um_prefetch_ms / r.vramx_ms;
         std::snprintf(spd_buf, sizeof(spd_buf), "%8.2fx", spd);
+        const char* path_str = r.used_native ? "NAT" : "VIRT";
+        double vram_used_mib = r.used_native ? r.native_mib : r.peak_z2_mib;
 
-        std::printf("%-22s | %7.1f | %5.2fx | %11.1f | %11.1f | %10s | %11s | %11s | %10.1f | %10s\n",
-                    r.workload.c_str(), r.virtual_gib, r.ratio, r.peak_z2_mib, r.host_spill_mib,
+        std::printf("%-22s | %-4s | %7.1f | %5.2fx | %11.1f | %11.1f | %10s | %11s | %11s | %10.1f | %10s\n",
+                    r.workload.c_str(), path_str, r.virtual_gib, r.ratio, vram_used_mib, r.host_spill_mib,
                     nat_buf, um_d_buf, um_p_buf, r.vramx_ms, spd_buf);
     }
-    std::printf("========================================================================================================================================\n");
+    std::printf("=================================================================================================================================================\n");
 }
 
 int main(int argc, char** argv) {
     std::string src_dir = resolve_source_dir_b(argc > 0 ? argv[0] : nullptr);
+    bool incomp_virt_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--incomp-virt-only") == 0) {
+            incomp_virt_only = true;
+        }
+    }
     vramx::RuntimeConfig probe_cfg = make_safe_rtx2050_config(src_dir);
-    std::printf("[Phase 4 Config] Zone2=%u slabs (%.1f MiB), Zone1=%u frames (%.1f MiB), PTE=%u pages (%.1f MiB), HostCap=%.1f GiB\n",
+    std::printf("[Phase 4 Config] NativeFastPath=%s, Zone2=%u slabs (%.1f MiB), Zone1=%u frames (%.1f MiB), PTE=%u pages (%.1f MiB), HostCap=%.1f GiB\n",
+                incomp_virt_only ? "DISABLED (forced virtualized check)" : "ENABLED",
                 probe_cfg.zone2_superslabs, probe_cfg.zone2_superslabs * 0.25,
                 probe_cfg.zone1_frames, probe_cfg.zone1_frames * 4096.0 / (1024.0 * 1024.0),
                 probe_cfg.max_virtual_pages, probe_cfg.max_virtual_pages * 8.0 / (1024.0 * 1024.0),
                 static_cast<double>(probe_cfg.host_pool_bytes) / (1024.0 * 1024.0 * 1024.0));
 
     std::vector<BenchRow> rows;
+    if (incomp_virt_only) {
+        for (double wg : {2.0, 3.0}) {
+            std::printf("Running Forced-Virtualized Incompressible Random @ %.1f GiB...\n", wg);
+            std::fflush(stdout);
+            rows.push_back(run_incomp_crossover_bench(src_dir, wg, true));
+        }
+        print_table(rows);
+        std::printf("\nFORCED-VIRTUALIZED INCOMPRESSIBLE BYPASS BENCHMARK PASSED ON RTX 2050\n");
+        return 0;
+    }
     const double sweep[4] = {2.0, 3.0, 6.0, 12.0};
 
     // 1. Incompressible Crossover Window (2.0 GiB & 3.0 GiB)

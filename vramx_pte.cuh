@@ -49,7 +49,14 @@ enum VramxResidency : uint32_t {
     RES_ZERO_ELIDED     = 0u, // All-zero 4 KB page (0 bytes allocated in VRAM/Host)
     RES_VRAM_COMPRESSED = 1u, // Resident in Zone 2 compressed super-slabs
     RES_ZONE1_ACTIVE    = 2u, // Checked out uncompressed in Zone 1 for STG / atomics
-    RES_HOST_BACKED     = 3u  // Evicted to compressed pinned System RAM pool
+    RES_HOST_BACKED     = 3u, // Evicted to compressed pinned System RAM pool
+    RES_NATIVE_DIRECT   = 4u  // Host-tracked native GPU buffer (bypasses PTE/Zone1/Zone2)
+};
+
+enum class CompressionHint : uint8_t {
+    AUTO             = 0u, // Warp entropy pre-check + 1.40x gain gate + auto-bypass streak
+    UNCOMPRESSED     = 1u, // Skip BDI scanning completely and emit CODEC_RAW_4KB
+    FORCE_COMPRESSED = 2u  // Opt out of RES_NATIVE_DIRECT & auto-bypass; always attempt full BDI
 };
 
 enum VramxCodec : uint32_t {

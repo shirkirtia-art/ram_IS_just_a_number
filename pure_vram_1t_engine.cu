@@ -1635,6 +1635,7 @@ static vramx::RuntimeConfig make_pure_vram_1t_config(const std::string& src_dir)
     }
 
     vramx::RuntimeConfig cfg{};
+    cfg.enable_native_fast_path = false; // Pure-VRAM 1T macro-slab pool manages Zone 2 explicitly
     cfg.max_virtual_pages = 8388608u; // 64 MiB VramxPTE table
     cfg.zone2_superslabs = z2_slabs;
     cfg.zone1_frames = 0u;            // Pure VRAM: 0 Zone 1 scratchpad frames

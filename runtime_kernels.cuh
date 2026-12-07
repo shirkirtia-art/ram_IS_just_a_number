@@ -25,6 +25,7 @@ struct FlushOp {
     uint32_t zone1_frame;
     uint32_t domain; // BdiDomain
     uint32_t epoch;
+    uint32_t hint;   // CompressionHint
 };
 
 struct FlushResult {
@@ -205,10 +206,11 @@ extern "C" __global__ void vramx_flush_zone1_to_zone2_kernel(
     const uint32_t* z1_words = reinterpret_cast<const uint32_t*>(
         zone1_base + (static_cast<uint64_t>(op.zone1_frame) << vramx::VRAMX_PAGE_SHIFT));
     vramx::BdiDomain dom = static_cast<vramx::BdiDomain>(op.domain);
+    vramx::CompressionHint hint = static_cast<vramx::CompressionHint>(op.hint & 0xFFu);
 
     bool alloc_failed = false;
     vramx::VramxPTE new_pte = vramx::compress_page_and_alloc(
-        alloc, z1_words, dom, false, op.epoch, &alloc_failed);
+        alloc, z1_words, dom, false, op.epoch, &alloc_failed, hint);
 
     if (alloc_failed) {
         if (lane == 0u) {
