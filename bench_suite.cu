@@ -1274,38 +1274,65 @@ static BenchRow run_stencil_bench(const std::string& src_dir, double virtual_gib
         rt.flush_zone1();
 
         // Timed Jacobi pass
+        const bool use_native_stencil =
+            rt.is_buffer_native_direct(g_in.buffer_id) &&
+            rt.is_buffer_native_direct(g_out.buffer_id);
         auto t0 = std::chrono::steady_clock::now();
         std::vector<vramx::TileTask> stencil_tasks;
-        const uint32_t tile_z = 16u; // 1,024 out pages + <= 1,152 in pages <= 4,096 pages
-        for (uint32_t z0 = 0u; z0 < nz; z0 += tile_z) {
-            uint32_t zc = std::min(tile_z, nz - z0);
-            uint32_t iz0 = (z0 > 0u) ? (z0 - 1u) : 0u;
-            uint32_t iz1 = std::min(nz, z0 + zc + 1u);
-            vramx::TileTask t{
-                g_out.buffer_id, z0 * 64u, zc * 64u, vramx::ACCESS_WRITE_ZONE2_DIRECT,
-                [=](vramx::Runtime& r, uint32_t, void* stream) {
-                    vramx::Zone2SlabAllocator alloc = r.device_allocator();
-                    vramx::VramxPTE* ptes = r.device_pte_table();
-                    const uint8_t* z1 = r.device_zone1_base();
-                    vramx::DeferredFreeQueue* dfq = r.device_deferred_queue();
-                    uint32_t ep = r.current_epoch();
-                    uint32_t* fc = r.device_fail_counter();
-                    uint32_t in_bv = g_in.base_vpage, out_bv = g_out.base_vpage;
-                    uint32_t n_z = nz, zs = z0, zcnt = zc;
-                    const float* in_nat = r.buffer_native_ptr(g_in);
-                    float* out_nat = r.buffer_native_ptr(g_out);
-                    uint32_t blks = (zc * 64u + 1u) / 2u; // 2 warps = 64 threads
+        if (use_native_stencil) {
+            const uint32_t native_tile_z = 256u;
+            for (uint32_t z0 = 0u; z0 < nz; z0 += native_tile_z) {
+                uint32_t zc = std::min(native_tile_z, nz - z0);
+                stencil_tasks.push_back(vramx::TileTask{
+                    g_out.buffer_id, z0 * 64u, zc * 64u, vramx::ACCESS_WRITE_DISCARD,
+                    [=](vramx::Runtime& r, uint32_t, void* stream) {
+                        const float* in_ptr = r.buffer_native_ptr(g_in);
+                        float* out_slice = r.buffer_native_ptr(g_out) + (static_cast<size_t>(z0) * 64u * 1024u);
+                        uint32_t n_z = nz, zs = z0, zcnt = zc;
+                        uint32_t blks = (zc * 64u + 3u) / 4u; // 4 warps = 128 threads
 #ifdef VRAMX_USE_NVRTC
-                    void* args[] = {&alloc, &ptes, &z1, &dfq, &ep, &fc, &in_bv, &out_bv, &n_z, &zs, &zcnt, &in_nat, &out_nat};
-                    r.launch_kernel(user_mod, "vramx_stencil_7pt_kernel", blks, 64u, 0u, stream, args);
+                        void* args[] = {&in_ptr, &out_slice, &n_z, &zs, &zcnt};
+                        r.launch_kernel(user_mod, "baseline_stencil_7pt_kernel", blks, 128u, 0u, stream, args);
 #else
-                    vramx_stencil_7pt_kernel<<<blks, 64u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
-                        alloc, ptes, z1, dfq, ep, fc, in_bv, out_bv, n_z, zs, zcnt, in_nat, out_nat);
+                        baseline_stencil_7pt_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                            in_ptr, out_slice, n_z, zs, zcnt);
 #endif
-                },
-                {vramx::TileSpan{g_in.buffer_id, iz0 * 64u, (iz1 - iz0) * 64u, vramx::ACCESS_READ_ONLY}}
-            };
-            stencil_tasks.push_back(std::move(t));
+                    },
+                    {vramx::TileSpan{g_in.buffer_id, 0u, grid_pages, vramx::ACCESS_READ_ONLY}}
+                });
+            }
+        } else {
+            const uint32_t tile_z = 16u; // 1,024 out pages + <= 1,152 in pages <= 4,096 pages
+            for (uint32_t z0 = 0u; z0 < nz; z0 += tile_z) {
+                uint32_t zc = std::min(tile_z, nz - z0);
+                uint32_t iz0 = (z0 > 0u) ? (z0 - 1u) : 0u;
+                uint32_t iz1 = std::min(nz, z0 + zc + 1u);
+                vramx::TileTask t{
+                    g_out.buffer_id, z0 * 64u, zc * 64u, vramx::ACCESS_WRITE_ZONE2_DIRECT,
+                    [=](vramx::Runtime& r, uint32_t, void* stream) {
+                        vramx::Zone2SlabAllocator alloc = r.device_allocator();
+                        vramx::VramxPTE* ptes = r.device_pte_table();
+                        const uint8_t* z1 = r.device_zone1_base();
+                        vramx::DeferredFreeQueue* dfq = r.device_deferred_queue();
+                        uint32_t ep = r.current_epoch();
+                        uint32_t* fc = r.device_fail_counter();
+                        uint32_t in_bv = g_in.base_vpage, out_bv = g_out.base_vpage;
+                        uint32_t n_z = nz, zs = z0, zcnt = zc;
+                        const float* in_nat = r.buffer_native_ptr(g_in);
+                        float* out_nat = r.buffer_native_ptr(g_out);
+                        uint32_t blks = (zc * 64u + 1u) / 2u; // 2 warps = 64 threads
+#ifdef VRAMX_USE_NVRTC
+                        void* args[] = {&alloc, &ptes, &z1, &dfq, &ep, &fc, &in_bv, &out_bv, &n_z, &zs, &zcnt, &in_nat, &out_nat};
+                        r.launch_kernel(user_mod, "vramx_stencil_7pt_kernel", blks, 64u, 0u, stream, args);
+#else
+                        vramx_stencil_7pt_kernel<<<blks, 64u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                            alloc, ptes, z1, dfq, ep, fc, in_bv, out_bv, n_z, zs, zcnt, in_nat, out_nat);
+#endif
+                    },
+                    {vramx::TileSpan{g_in.buffer_id, iz0 * 64u, (iz1 - iz0) * 64u, vramx::ACCESS_READ_ONLY}}
+                };
+                stencil_tasks.push_back(std::move(t));
+            }
         }
         rt.submit(stencil_tasks);
         rt.synchronize();

@@ -168,6 +168,8 @@ struct BufferDesc {
     uint32_t flush_eval_count = 0u;
     uint32_t flush_raw_count = 0u;
     bool auto_uncompressed = false;
+    bool probe_small_done = false;
+    bool probe_done = false;
 };
 
 struct PreparedBatch {
@@ -463,6 +465,16 @@ struct Runtime::Impl {
         return nullptr;
     }
 
+    BufferDesc* find_buffer_for_vpage_cached(uint32_t vp, BufferDesc*& cached) {
+        if (cached != nullptr &&
+            vp >= cached->base_vpage &&
+            vp < cached->base_vpage + cached->num_pages) {
+            return cached;
+        }
+        cached = find_buffer_for_vpage(vp);
+        return cached;
+    }
+
     CompressionHint effective_hint_for_buffer(const BufferDesc& bd) const {
         if (bd.hint == CompressionHint::FORCE_COMPRESSED) {
             return CompressionHint::FORCE_COMPRESSED;
@@ -473,17 +485,22 @@ struct Runtime::Impl {
         return CompressionHint::AUTO;
     }
 
-    void record_flush_hint_feedback(uint32_t vp, const FlushResult& fr) {
+    void record_flush_hint_feedback(uint32_t vp, const FlushResult& fr, BufferDesc*& cached) {
         if (fr.residency != RES_VRAM_COMPRESSED) return;
-        BufferDesc* bd = find_buffer_for_vpage(vp);
-        if (bd == nullptr || bd->hint != CompressionHint::AUTO || bd->auto_uncompressed) return;
+        BufferDesc* bd = find_buffer_for_vpage_cached(vp, cached);
+        if (bd == nullptr || bd->probe_done ||
+            bd->hint != CompressionHint::AUTO || bd->auto_uncompressed) {
+            return;
+        }
         bd->flush_eval_count++;
         if (fr.codec == CODEC_RAW_4KB) {
             bd->flush_raw_count++;
         }
-        if (bd->flush_eval_count >= 256u &&
-            bd->flush_raw_count * 10u >= bd->flush_eval_count * 9u) {
-            bd->auto_uncompressed = true;
+        if (bd->flush_eval_count >= 256u) {
+            if (bd->flush_raw_count * 10u >= bd->flush_eval_count * 9u) {
+                bd->auto_uncompressed = true;
+            }
+            bd->probe_done = true;
         }
     }
 
@@ -752,8 +769,9 @@ struct Runtime::Impl {
         }
     }
 
-    // Execute batched vramx_flush_zone1_to_zone2_kernel across `ops` with dynamic auto-bypass detection.
-    // Shared by flush_zone1_internal() and demote_native_buffers_to_virtualized().
+    // Execute batched vramx_flush_zone1_to_zone2_kernel across `ops`.
+    // Zero steady-state probe overhead: once initial 256-page probes settle (`probe_done`),
+    // skips per-page buffer lookups, chunk splitting, and extra headroom/reclaim calls.
     void execute_flush_ops(
             std::vector<FlushOp>& ops,
             const std::vector<uint32_t>* flush_frames,
@@ -761,29 +779,46 @@ struct Runtime::Impl {
             bool release_zone1_frames) {
         if (ops.empty()) return;
 
+        bool any_probe_pending = false;
+        for (const BufferDesc& b : buffers) {
+            if (!b.probe_done && b.hint == CompressionHint::AUTO && !b.auto_uncompressed) {
+                any_probe_pending = true;
+                break;
+            }
+        }
+
         uint32_t total_ops = static_cast<uint32_t>(ops.size());
+        uint32_t worst_case_slabs = std::max(16u, (total_ops + 63u) / 64u + 16u);
+        ensure_zone2_headroom(worst_case_slabs, -1);
+
         uint32_t cap = std::max(256u, flush_ops_cap);
         std::vector<FlushResult> h_results(total_ops);
+        BufferDesc* cached_bd = nullptr;
 
         uint32_t off = 0u;
         while (off < total_ops) {
-            // Probe first 256 pages cleanly if any AUTO buffer has <256 evaluated compressed pages
+            // Split at most ONE 256-page probe chunk per buffer while any probe is unsettled
             bool probe_small = false;
-            if (total_ops - off > 256u) {
-                BufferDesc* bd0 = find_buffer_for_vpage(ops[off].vpage_id);
-                if (bd0 != nullptr && bd0->hint == CompressionHint::AUTO &&
-                    !bd0->auto_uncompressed && bd0->flush_eval_count < 256u) {
+            if (any_probe_pending && (total_ops - off > 256u)) {
+                BufferDesc* bd0 = find_buffer_for_vpage_cached(ops[off].vpage_id, cached_bd);
+                if (bd0 != nullptr && !bd0->probe_done && !bd0->probe_small_done &&
+                    bd0->hint == CompressionHint::AUTO && !bd0->auto_uncompressed) {
                     probe_small = true;
+                    bd0->probe_small_done = true;
                 }
             }
             uint32_t chunk = std::min(probe_small ? 256u : cap, total_ops - off);
-            uint32_t worst_case_slabs = std::max(16u, (chunk + 63u) / 64u + 16u);
-            ensure_zone2_headroom(worst_case_slabs, -1);
+            if (off > 0u && total_ops > cap) {
+                uint32_t chunk_slabs = std::max(16u, (chunk + 63u) / 64u + 16u);
+                ensure_zone2_headroom(chunk_slabs, -1);
+            }
 
-            for (uint32_t k = 0u; k < chunk; ++k) {
-                BufferDesc* bd = find_buffer_for_vpage(ops[off + k].vpage_id);
-                if (bd != nullptr) {
-                    ops[off + k].hint = static_cast<uint32_t>(effective_hint_for_buffer(*bd));
+            if (any_probe_pending && off > 0u) {
+                for (uint32_t k = 0u; k < chunk; ++k) {
+                    BufferDesc* bd = find_buffer_for_vpage_cached(ops[off + k].vpage_id, cached_bd);
+                    if (bd != nullptr) {
+                        ops[off + k].hint = static_cast<uint32_t>(effective_hint_for_buffer(*bd));
+                    }
                 }
             }
 
@@ -826,7 +861,9 @@ struct Runtime::Impl {
                 if (fr.residency == RES_VRAM_COMPRESSED) {
                     touch_vram_lru(vp, hs);
                 }
-                record_flush_hint_feedback(vp, fr);
+                if (any_probe_pending) {
+                    record_flush_hint_feedback(vp, fr, cached_bd);
+                }
 
                 if (release_zone1_frames && flush_frames != nullptr) {
                     uint32_t f = (*flush_frames)[i];
@@ -838,9 +875,22 @@ struct Runtime::Impl {
                 stats.zone1_flushes++;
             }
 
-            reclaim_deferred_epoch(current_epoch);
+            if (any_probe_pending) {
+                any_probe_pending = false;
+                for (const BufferDesc& b : buffers) {
+                    if (!b.probe_done && b.hint == CompressionHint::AUTO && !b.auto_uncompressed) {
+                        any_probe_pending = true;
+                        break;
+                    }
+                }
+            }
+
             off += chunk;
+            if (off < total_ops) {
+                reclaim_deferred_epoch(current_epoch);
+            }
         }
+        reclaim_deferred_epoch(current_epoch);
     }
 
     void flush_zone1_internal(bool unpinned_only) {
@@ -849,6 +899,7 @@ struct Runtime::Impl {
         std::vector<uint32_t> flush_frames;
         ops.reserve(zone1_meta.size());
         flush_frames.reserve(zone1_meta.size());
+        BufferDesc* cached_bd = nullptr;
 
         for (uint32_t f = 0u; f < cfg.zone1_frames; ++f) {
             const Zone1FrameMeta& fm = zone1_meta[f];
@@ -857,7 +908,7 @@ struct Runtime::Impl {
             if (fm.pin_count > 0u) continue;
 
             const HostPageState& hs = get_page_state(fm.vpage_id);
-            BufferDesc* bd = find_buffer_for_vpage(fm.vpage_id);
+            BufferDesc* bd = find_buffer_for_vpage_cached(fm.vpage_id, cached_bd);
             CompressionHint h = (bd != nullptr) ? effective_hint_for_buffer(*bd) : CompressionHint::AUTO;
             ops.push_back(FlushOp{
                 fm.vpage_id, f, hs.domain, current_epoch, static_cast<uint32_t>(h)
@@ -1581,9 +1632,10 @@ uint32_t Runtime::alloc_virtual_range(
         }
     }
 
+    bool non_auto = (hint != CompressionHint::AUTO);
     impl_->buffers.push_back(BufferDesc{
         out_base_vpage, num_pages, domain, hint, nat_ptr,
-        (nat_ptr != nullptr) ? req_bytes : 0ull, 0u, 0u, false
+        (nat_ptr != nullptr) ? req_bytes : 0ull, 0u, 0u, false, non_auto, non_auto
     });
     if (impl_->virtual_pools_initialized) {
         for (uint32_t i = 0u; i < num_pages; ++i) {
@@ -1877,10 +1929,13 @@ RuntimeStats Runtime::get_stats() {
 
 void Runtime::set_buffer_compression_hint(uint32_t buffer_id, CompressionHint hint) {
     assert(impl_->initialized && buffer_id < impl_->buffers.size());
+    bool non_auto = (hint != CompressionHint::AUTO);
     impl_->buffers[buffer_id].hint = hint;
     impl_->buffers[buffer_id].flush_eval_count = 0u;
     impl_->buffers[buffer_id].flush_raw_count = 0u;
     impl_->buffers[buffer_id].auto_uncompressed = false;
+    impl_->buffers[buffer_id].probe_small_done = non_auto;
+    impl_->buffers[buffer_id].probe_done = non_auto;
     if (hint == CompressionHint::FORCE_COMPRESSED && !impl_->virtual_pools_initialized) {
         impl_->demote_native_buffers_to_virtualized();
     }
