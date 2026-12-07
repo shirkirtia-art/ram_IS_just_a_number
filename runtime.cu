@@ -131,14 +131,24 @@ private:
     std::vector<uint64_t> free_lists_[VRAMX_NUM_SIZE_CLASSES];
 };
 
+static constexpr uint8_t kClockFlagRef      = 0x01u;
+static constexpr uint8_t kClockFlagHot      = 0x02u;
+static constexpr uint8_t kClockFlagInClock  = 0x04u;
+static constexpr uint8_t kClockFlagInGhost  = 0x08u;
+static constexpr uint8_t kClockFlagEvicting = 0x10u;
+
 struct HostPageState {
     uint8_t residency = RES_ZERO_ELIDED;
     uint8_t codec = CODEC_RAW_4KB;
     uint8_t domain = BDI_UNSIGNED_U32;
-    uint8_t reserved = 0u;
+    uint8_t access_freq = 0u;
     uint16_t quantized_bursts = 0u;
+    uint8_t dirty_flushes = 0u;
+    uint8_t clock_flags = 0u;
     uint32_t pinned_window = 0u;
     uint32_t zone1_frame = UINT32_MAX;
+    uint32_t last_batch_id = 0u;
+    uint32_t evict_epoch = 0u;
     uint32_t last_touch_seq = 0u;
     uint64_t host_slab_idx_32B = 0ull;
 };
@@ -146,6 +156,7 @@ struct HostPageState {
 static constexpr uint32_t kPageChunkShift = 10u; // 1,024 pages per host directory chunk
 static constexpr uint32_t kPageChunkSize = 1u << kPageChunkShift;
 static constexpr uint32_t kPageChunkMask = kPageChunkSize - 1u;
+static constexpr uint32_t kPipelineDepth = 3u;
 
 struct HostPageChunk {
     HostPageState pages[kPageChunkSize];
@@ -163,6 +174,7 @@ struct BufferDesc {
     uint32_t num_pages = 0u;
     BdiDomain domain = BDI_UNSIGNED_U32;
     CompressionHint hint = CompressionHint::AUTO;
+    ExtentHint extent_hint = ExtentHint::AUTO;
     void* native_ptr = nullptr;
     size_t native_bytes = 0ull;
     uint32_t flush_eval_count = 0u;
@@ -170,12 +182,104 @@ struct BufferDesc {
     bool auto_uncompressed = false;
     bool probe_small_done = false;
     bool probe_done = false;
+    uint64_t total_spans_submitted = 0ull;
+    uint64_t small_spans_submitted = 0ull;
+};
+
+struct ExtentSpan {
+    uint32_t start_vpage = 0u;
+    uint32_t count = 0u;
+    AccessMode mode = ACCESS_READ_ONLY;
+    uint32_t buffer_id = 0u;
+};
+
+// Lightweight interval-union tracker avoiding per-4KB hash allocations on batch spans.
+struct IntervalSet {
+    std::vector<std::pair<uint32_t, uint32_t>> ranges; // sorted, disjoint [start, end)
+    uint32_t total_count = 0u;
+
+    void clear() {
+        ranges.clear();
+        total_count = 0u;
+    }
+
+    uint32_t count_new(uint32_t s, uint32_t e) const {
+        if (s >= e) return 0u;
+        if (ranges.empty() || s >= ranges.back().second) {
+            return e - s;
+        }
+        uint32_t overlap = 0u;
+        auto it = std::lower_bound(
+            ranges.begin(), ranges.end(), std::make_pair(s, 0u),
+            [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
+                return a.second <= b.first;
+            });
+        while (it != ranges.end() && it->first < e) {
+            uint32_t os = std::max(s, it->first);
+            uint32_t oe = std::min(e, it->second);
+            if (oe > os) overlap += (oe - os);
+            ++it;
+        }
+        return (e - s) - overlap;
+    }
+
+    void add(uint32_t s, uint32_t e) {
+        if (s >= e) return;
+        if (ranges.empty() || s > ranges.back().second) {
+            ranges.emplace_back(s, e);
+            total_count += (e - s);
+            return;
+        }
+        if (s == ranges.back().second) {
+            total_count += (e - s);
+            ranges.back().second = e;
+            return;
+        }
+        if (s >= ranges.back().first && e <= ranges.back().second) {
+            return;
+        }
+        auto it = std::lower_bound(
+            ranges.begin(), ranges.end(), std::make_pair(s, 0u),
+            [](const std::pair<uint32_t, uint32_t>& a, const std::pair<uint32_t, uint32_t>& b) {
+                return a.second < b.first;
+            });
+        uint32_t ns = s, ne = e;
+        uint32_t removed = 0u;
+        auto erase_start = it;
+        while (it != ranges.end() && it->first <= ne) {
+            ns = std::min(ns, it->first);
+            ne = std::max(ne, it->second);
+            removed += (it->second - it->first);
+            ++it;
+        }
+        total_count += (ne - ns) - removed;
+        size_t pos = static_cast<size_t>(erase_start - ranges.begin());
+        if (erase_start == it) {
+            ranges.insert(erase_start, std::make_pair(ns, ne));
+        } else {
+            ranges.erase(erase_start, it);
+            ranges.insert(ranges.begin() + static_cast<ptrdiff_t>(pos), std::make_pair(ns, ne));
+        }
+    }
 };
 
 struct PreparedBatch {
     std::vector<const TileTask*> tasks;
-    std::vector<std::pair<uint32_t, AccessMode>> unique_pages; // (vpage_id, strongest mode)
-    uint32_t needed_new_zone1 = 0u;
+    std::vector<ExtentSpan> unique_extents;
+};
+
+struct PendingEvictBatch {
+    bool active = false;
+    uint32_t planned_bytes = 0u;
+    uint32_t n_cands = 0u;
+    uint32_t target_epoch = 0u;
+    std::vector<uint32_t> cand_vpages;
+};
+
+enum StreamKind {
+    STREAM_COMPUTE = 0,
+    STREAM_H2D     = 1,
+    STREAM_D2H     = 2
 };
 
 } // namespace
@@ -186,20 +290,28 @@ struct Runtime::Impl {
     bool virtual_pools_initialized = false;
     size_t native_budget_bytes = 0ull;
     size_t total_native_bytes = 0ull;
+    uint32_t effective_evict_staging_bytes = 0u;
+    uint64_t pending_compute_df_est = 0ull;
 
 #ifdef VRAMX_USE_NVRTC
     CUdevice dev{};
     CUcontext ctx{};
     CUmodule rt_mod{};
     CUstream compute_stream{};
-    CUstream copy_stream{};
-    CUevent copy_done[2]{};
-    CUevent compute_done[2]{};
-    bool copy_pending[2] = {false, false};
-    bool compute_pending[2] = {false, false};
+    CUstream h2d_stream{};
+    CUstream d2h_stream{};
+    CUevent h2d_done[kPipelineDepth]{};
+    CUevent d2h_done[kPipelineDepth]{};
+    CUevent compute_done[kPipelineDepth]{};
+    bool h2d_pending[kPipelineDepth] = {false, false, false};
+    bool d2h_pending[kPipelineDepth] = {false, false, false};
+    bool compute_pending[kPipelineDepth] = {false, false, false};
+    uint32_t inflight_h2d_slabs[kPipelineDepth] = {0u, 0u, 0u};
     CUfunction fn_init{};
     CUfunction fn_checkout{};
+    CUfunction fn_checkout_extent{};
     CUfunction fn_flush{};
+    CUfunction fn_flush_extent{};
     CUfunction fn_commit_prefetch{};
     CUfunction fn_evict_pack{};
     CUfunction fn_commit_evict{};
@@ -207,11 +319,15 @@ struct Runtime::Impl {
     CUfunction fn_count_unbound{};
 #else
     cudaStream_t compute_stream{};
-    cudaStream_t copy_stream{};
-    cudaEvent_t copy_done[2]{};
-    cudaEvent_t compute_done[2]{};
-    bool copy_pending[2] = {false, false};
-    bool compute_pending[2] = {false, false};
+    cudaStream_t h2d_stream{};
+    cudaStream_t d2h_stream{};
+    cudaEvent_t h2d_done[kPipelineDepth]{};
+    cudaEvent_t d2h_done[kPipelineDepth]{};
+    cudaEvent_t compute_done[kPipelineDepth]{};
+    bool h2d_pending[kPipelineDepth] = {false, false, false};
+    bool d2h_pending[kPipelineDepth] = {false, false, false};
+    bool compute_pending[kPipelineDepth] = {false, false, false};
+    uint32_t inflight_h2d_slabs[kPipelineDepth] = {0u, 0u, 0u};
 #endif
 
     // Device pools & metadata
@@ -219,39 +335,51 @@ struct Runtime::Impl {
     Zone2SlabAllocator d_alloc{};
     uint8_t* d_zone1_base = nullptr;
 
-    // Ping-pong DeferredFreeQueue (compute_stream vs dedicated copy_stream eviction queue)
+    // Ping-pong DeferredFreeQueue for compute_stream & per-slot eviction queues on d2h_stream
     DeferredFreeEntry* d_df_entries[2] = {nullptr, nullptr};
     DeferredFreeQueue* d_df_queues[2] = {nullptr, nullptr};
     uint32_t active_df_idx = 0u;
-    DeferredFreeEntry* d_evict_df_entries[2] = {nullptr, nullptr};
-    DeferredFreeQueue* d_evict_df_queues[2] = {nullptr, nullptr};
-    uint32_t active_evict_df_idx = 0u;
+    DeferredFreeEntry* d_evict_df_entries[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    DeferredFreeQueue* d_evict_df_queues[kPipelineDepth] = {nullptr, nullptr, nullptr};
     uint32_t* d_reclaimed_tmp = nullptr;
-    uint32_t* d_evict_reclaimed_tmp = nullptr;
+    uint32_t* d_evict_reclaimed_tmp[kPipelineDepth] = {nullptr, nullptr, nullptr};
     uint32_t* d_unbound_tmp = nullptr;
     uint32_t* d_fail_tmp = nullptr;
 
-    // Double-buffered prefetch staging + Checkout/Flush/Evict scratch
-    uint8_t* h_prefetch_staging[2] = {nullptr, nullptr};
-    uint8_t* d_prefetch_staging[2] = {nullptr, nullptr};
-    PrefetchMeta* h_prefetch_meta[2] = {nullptr, nullptr};
-    PrefetchMeta* d_prefetch_meta[2] = {nullptr, nullptr};
+    // Triple-buffered H2D prefetch & D2H eviction staging rings + pinned command buffers
+    uint8_t* h_prefetch_staging[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    uint8_t* d_prefetch_staging[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    PrefetchMeta* h_prefetch_meta[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    PrefetchMeta* d_prefetch_meta[kPipelineDepth] = {nullptr, nullptr, nullptr};
 
-    CheckoutOp* d_checkout_ops = nullptr;
+    CheckoutOp* h_checkout_ops[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    CheckoutOp* d_checkout_ops[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    CheckoutExtentOp* h_checkout_extents[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    CheckoutExtentOp* d_checkout_extents[kPipelineDepth] = {nullptr, nullptr, nullptr};
     uint32_t checkout_ops_cap = 0u;
+
+    FlushOp* h_flush_ops = nullptr;
     FlushOp* d_flush_ops = nullptr;
+    FlushExtentOp* h_flush_extents = nullptr;
+    FlushExtentOp* d_flush_extents = nullptr;
+    FlushResult* h_flush_results = nullptr;
     FlushResult* d_flush_results = nullptr;
     uint32_t flush_ops_cap = 0u;
 
-    uint8_t* h_evict_staging = nullptr;
-    uint8_t* d_evict_staging = nullptr;
-    EvictMeta* h_evict_meta = nullptr;
-    EvictMeta* d_evict_meta = nullptr;
-    uint32_t* d_cand_vpages = nullptr;
-    uint32_t* d_evict_used_bytes = nullptr;
-    EvictCommitOp* d_evict_commit_ops = nullptr;
+    uint8_t* h_evict_staging[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    uint8_t* d_evict_staging[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    EvictMeta* h_evict_meta[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    EvictMeta* d_evict_meta[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    uint32_t* h_cand_vpages[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    uint32_t* d_cand_vpages[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    uint32_t* h_evict_used_bytes[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    uint32_t* d_evict_used_bytes[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    EvictCommitOp* h_evict_commit_ops[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    EvictCommitOp* d_evict_commit_ops[kPipelineDepth] = {nullptr, nullptr, nullptr};
+    PendingEvictBatch pending_evicts[kPipelineDepth]{};
+    uint32_t next_evict_slot = 0u;
 
-    // Host memory & virtualization tables
+    // Host memory & Clock-Pro virtualization tables
     uint8_t* h_host_pool_raw = nullptr;
     HostSlabPool host_pool;
     std::vector<BufferDesc> buffers;
@@ -259,8 +387,14 @@ struct Runtime::Impl {
     std::vector<std::unique_ptr<HostPageChunk>> page_dir;
     std::vector<Zone1FrameMeta> zone1_meta;
     std::vector<uint32_t> free_zone1_frames;
-    std::deque<std::pair<uint32_t, uint32_t>> vram_lru;
+    std::deque<uint32_t> clock_ring;
+    std::deque<std::pair<uint32_t, uint32_t>> ghost_ring;
+    uint32_t target_hot_pages = 1024u;
+    uint32_t max_hot_pages_cap = 16384u;
+    uint32_t max_ghost_entries = 65536u;
+    uint32_t hot_in_clock_count = 0u;
     uint32_t touch_seq = 1u;
+    uint32_t cur_submit_batch_id = 1u;
     uint32_t current_epoch = 1u;
     uint32_t host_backed_count = 0u;
 
@@ -321,21 +455,32 @@ struct Runtime::Impl {
 #endif
     }
 
-    void memset_zero_async(void* d_ptr, size_t bytes, bool use_copy_stream) {
+#ifdef VRAMX_USE_NVRTC
+    CUstream pick_stream(StreamKind sk) const {
+        if (sk == STREAM_H2D) return h2d_stream;
+        if (sk == STREAM_D2H) return d2h_stream;
+        return compute_stream;
+    }
+#else
+    cudaStream_t pick_stream(StreamKind sk) const {
+        if (sk == STREAM_H2D) return h2d_stream;
+        if (sk == STREAM_D2H) return d2h_stream;
+        return compute_stream;
+    }
+#endif
+
+    void memset_zero_async(void* d_ptr, size_t bytes, StreamKind sk) {
         if (d_ptr == nullptr || bytes == 0u) return;
 #ifdef VRAMX_USE_NVRTC
-        CUstream s = use_copy_stream ? copy_stream : compute_stream;
-        VRAMX_CHECK_DRV(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_ptr), 0, bytes, s));
+        VRAMX_CHECK_DRV(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(d_ptr), 0, bytes, pick_stream(sk)));
 #else
-        cudaStream_t s = use_copy_stream ? copy_stream : compute_stream;
-        VRAMX_CHECK_RT(cudaMemsetAsync(d_ptr, 0, bytes, s));
+        VRAMX_CHECK_RT(cudaMemsetAsync(d_ptr, 0, bytes, pick_stream(sk)));
 #endif
     }
 
     void h2d_sync(void* d_dst, const void* h_src, size_t bytes) {
 #ifdef VRAMX_USE_NVRTC
         VRAMX_CHECK_DRV(cuMemcpyHtoD(reinterpret_cast<CUdeviceptr>(d_dst), h_src, bytes));
-        // Ensure stream-0 pageable DMA staging finishes before CU_STREAM_NON_BLOCKING kernels read it
         VRAMX_CHECK_DRV(cuStreamSynchronize(nullptr));
 #else
         VRAMX_CHECK_RT(cudaMemcpy(d_dst, h_src, bytes, cudaMemcpyHostToDevice));
@@ -351,23 +496,21 @@ struct Runtime::Impl {
 #endif
     }
 
-    void h2d_async(void* d_dst, const void* h_src, size_t bytes, bool use_copy_stream) {
+    void h2d_async(void* d_dst, const void* h_src, size_t bytes, StreamKind sk) {
+        if (bytes == 0u) return;
 #ifdef VRAMX_USE_NVRTC
-        CUstream s = use_copy_stream ? copy_stream : compute_stream;
-        VRAMX_CHECK_DRV(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(d_dst), h_src, bytes, s));
+        VRAMX_CHECK_DRV(cuMemcpyHtoDAsync(reinterpret_cast<CUdeviceptr>(d_dst), h_src, bytes, pick_stream(sk)));
 #else
-        cudaStream_t s = use_copy_stream ? copy_stream : compute_stream;
-        VRAMX_CHECK_RT(cudaMemcpyAsync(d_dst, h_src, bytes, cudaMemcpyHostToDevice, s));
+        VRAMX_CHECK_RT(cudaMemcpyAsync(d_dst, h_src, bytes, cudaMemcpyHostToDevice, pick_stream(sk)));
 #endif
     }
 
-    void d2h_async(void* h_dst, const void* d_src, size_t bytes, bool use_copy_stream) {
+    void d2h_async(void* h_dst, const void* d_src, size_t bytes, StreamKind sk) {
+        if (bytes == 0u) return;
 #ifdef VRAMX_USE_NVRTC
-        CUstream s = use_copy_stream ? copy_stream : compute_stream;
-        VRAMX_CHECK_DRV(cuMemcpyDtoHAsync(h_dst, reinterpret_cast<CUdeviceptr>(d_src), bytes, s));
+        VRAMX_CHECK_DRV(cuMemcpyDtoHAsync(h_dst, reinterpret_cast<CUdeviceptr>(d_src), bytes, pick_stream(sk)));
 #else
-        cudaStream_t s = use_copy_stream ? copy_stream : compute_stream;
-        VRAMX_CHECK_RT(cudaMemcpyAsync(h_dst, d_src, bytes, cudaMemcpyDeviceToHost, s));
+        VRAMX_CHECK_RT(cudaMemcpyAsync(h_dst, d_src, bytes, cudaMemcpyDeviceToHost, pick_stream(sk)));
 #endif
     }
 
@@ -379,22 +522,48 @@ struct Runtime::Impl {
 #endif
     }
 
-    void sync_copy() {
+    void sync_h2d() {
 #ifdef VRAMX_USE_NVRTC
-        VRAMX_CHECK_DRV(cuStreamSynchronize(copy_stream));
+        VRAMX_CHECK_DRV(cuStreamSynchronize(h2d_stream));
 #else
-        VRAMX_CHECK_RT(cudaStreamSynchronize(copy_stream));
+        VRAMX_CHECK_RT(cudaStreamSynchronize(h2d_stream));
+#endif
+        for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+            h2d_pending[s] = false;
+            inflight_h2d_slabs[s] = 0u;
+        }
+    }
+
+    void sync_d2h() {
+#ifdef VRAMX_USE_NVRTC
+        VRAMX_CHECK_DRV(cuStreamSynchronize(d2h_stream));
+#else
+        VRAMX_CHECK_RT(cudaStreamSynchronize(d2h_stream));
 #endif
     }
 
-    void wait_copy_event(uint32_t slot) {
-        if (!copy_pending[slot]) return;
+    void wait_h2d_event(uint32_t slot) {
+        if (!h2d_pending[slot]) {
+            inflight_h2d_slabs[slot] = 0u;
+            return;
+        }
 #ifdef VRAMX_USE_NVRTC
-        VRAMX_CHECK_DRV(cuEventSynchronize(copy_done[slot]));
+        VRAMX_CHECK_DRV(cuEventSynchronize(h2d_done[slot]));
 #else
-        VRAMX_CHECK_RT(cudaEventSynchronize(copy_done[slot]));
+        VRAMX_CHECK_RT(cudaEventSynchronize(h2d_done[slot]));
 #endif
-        copy_pending[slot] = false;
+        h2d_pending[slot] = false;
+        inflight_h2d_slabs[slot] = 0u;
+    }
+
+    void wait_d2h_event(uint32_t slot) {
+        if (!d2h_pending[slot]) return;
+#ifdef VRAMX_USE_NVRTC
+        VRAMX_CHECK_DRV(cuEventSynchronize(d2h_done[slot]));
+#else
+        VRAMX_CHECK_RT(cudaEventSynchronize(d2h_done[slot]));
+#endif
+        d2h_pending[slot] = false;
     }
 
     void wait_compute_event(uint32_t slot) {
@@ -407,12 +576,30 @@ struct Runtime::Impl {
         compute_pending[slot] = false;
     }
 
-    void compute_wait_on_copy_event(uint32_t slot) {
-        if (!copy_pending[slot]) return;
+    void compute_wait_on_h2d_event(uint32_t slot) {
+        if (!h2d_pending[slot]) return;
 #ifdef VRAMX_USE_NVRTC
-        VRAMX_CHECK_DRV(cuStreamWaitEvent(compute_stream, copy_done[slot], 0u));
+        VRAMX_CHECK_DRV(cuStreamWaitEvent(compute_stream, h2d_done[slot], 0u));
 #else
-        VRAMX_CHECK_RT(cudaStreamWaitEvent(compute_stream, copy_done[slot], 0u));
+        VRAMX_CHECK_RT(cudaStreamWaitEvent(compute_stream, h2d_done[slot], 0u));
+#endif
+    }
+
+    void h2d_wait_on_d2h_event(uint32_t slot) {
+        if (!d2h_pending[slot]) return;
+#ifdef VRAMX_USE_NVRTC
+        VRAMX_CHECK_DRV(cuStreamWaitEvent(h2d_stream, d2h_done[slot], 0u));
+#else
+        VRAMX_CHECK_RT(cudaStreamWaitEvent(h2d_stream, d2h_done[slot], 0u));
+#endif
+    }
+
+    void d2h_wait_on_compute_event(uint32_t slot) {
+        if (!compute_pending[slot]) return;
+#ifdef VRAMX_USE_NVRTC
+        VRAMX_CHECK_DRV(cuStreamWaitEvent(d2h_stream, compute_done[slot], 0u));
+#else
+        VRAMX_CHECK_RT(cudaStreamWaitEvent(d2h_stream, compute_done[slot], 0u));
 #endif
     }
 
@@ -431,10 +618,83 @@ struct Runtime::Impl {
         return &page_dir[dir_idx]->pages[vpage_id & kPageChunkMask];
     }
 
-    void touch_vram_lru(uint32_t vpage_id, HostPageState& hs) {
-        uint32_t seq = ++touch_seq;
-        hs.last_touch_seq = seq;
-        vram_lru.emplace_back(vpage_id, seq);
+    void touch_clockpro(uint32_t vpage_id, HostPageState& hs, uint32_t batch_id, bool is_dirty_write) {
+        hs.last_touch_seq = ++touch_seq;
+        hs.clock_flags |= kClockFlagRef;
+        if (hs.last_batch_id != batch_id) {
+            hs.last_batch_id = batch_id;
+            if (hs.access_freq < 255u) hs.access_freq++;
+        }
+        if (is_dirty_write && hs.dirty_flushes < 255u) {
+            hs.dirty_flushes++;
+        }
+        if (!(hs.clock_flags & kClockFlagInClock)) {
+            hs.clock_flags |= kClockFlagInClock;
+            hs.clock_flags &= ~(kClockFlagInGhost | kClockFlagEvicting);
+            clock_ring.push_back(vpage_id);
+            if (hs.clock_flags & kClockFlagHot) {
+                hot_in_clock_count++;
+            }
+        }
+    }
+
+    void record_ghost_eviction(uint32_t vpage_id, HostPageState& hs) {
+        hs.evict_epoch = current_epoch;
+        hs.clock_flags &= ~(kClockFlagInClock | kClockFlagRef | kClockFlagHot | kClockFlagEvicting);
+        hs.clock_flags |= kClockFlagInGhost;
+        ghost_ring.emplace_back(vpage_id, current_epoch);
+        while (ghost_ring.size() > max_ghost_entries) {
+            auto old = ghost_ring.front();
+            ghost_ring.pop_front();
+            HostPageState* ohs = nullptr;
+            uint32_t d_idx = old.first >> kPageChunkShift;
+            if (d_idx < page_dir.size() && page_dir[d_idx]) {
+                ohs = &page_dir[d_idx]->pages[old.first & kPageChunkMask];
+            }
+            if (ohs != nullptr && (ohs->clock_flags & kClockFlagInGhost) &&
+                ohs->evict_epoch == old.second) {
+                ohs->clock_flags &= ~kClockFlagInGhost;
+            }
+        }
+    }
+
+    void on_host_prefetch_refault(HostPageState& hs) {
+        stats.eviction_re_faults++;
+        if (hs.clock_flags & kClockFlagInGhost) {
+            hs.clock_flags &= ~kClockFlagInGhost;
+            if (!(hs.clock_flags & kClockFlagHot)) {
+                hs.clock_flags |= kClockFlagHot;
+                stats.clockpro_hot_promotions++;
+                if (target_hot_pages < max_hot_pages_cap) {
+                    target_hot_pages = std::min(max_hot_pages_cap, target_hot_pages + 32u);
+                }
+            }
+        }
+        hs.clock_flags |= kClockFlagRef;
+    }
+
+    ExtentHint effective_extent_hint_for_buffer(const BufferDesc& bd) const {
+        if (bd.extent_hint != ExtentHint::AUTO) {
+            return bd.extent_hint;
+        }
+        if (bd.total_spans_submitted >= 16ull &&
+            bd.small_spans_submitted * 2ull > bd.total_spans_submitted) {
+            return ExtentHint::PAGE_4KB;
+        }
+        if (bd.num_pages >= 65536u) {
+            return ExtentHint::EXTENT_256KB;
+        }
+        if (bd.num_pages >= 16384u) {
+            return ExtentHint::EXTENT_64KB;
+        }
+        return ExtentHint::PAGE_4KB;
+    }
+
+    uint32_t extent_pages_for_buffer(const BufferDesc& bd) const {
+        ExtentHint eh = effective_extent_hint_for_buffer(bd);
+        if (eh == ExtentHint::EXTENT_256KB) return 64u;
+        if (eh == ExtentHint::EXTENT_64KB) return 16u;
+        return 1u;
     }
 
     void query_vram_info(size_t& free_b, size_t& total_b) {
@@ -506,262 +766,462 @@ struct Runtime::Impl {
 
     uint32_t query_free_superslabs_now() {
         if (!virtual_pools_initialized) return 0u;
-        memset_zero_async(d_unbound_tmp, sizeof(uint32_t), true);
+        memset_zero_async(d_unbound_tmp, sizeof(uint32_t), STREAM_D2H);
         uint32_t max_leaf = (d_alloc.num_superslabs + 63u) >> 6;
         uint32_t blocks = std::max(1u, (max_leaf + 255u) / 256u);
 #ifdef VRAMX_USE_NVRTC
         void* args[] = {&d_alloc.unbound, &d_alloc.num_superslabs, &d_unbound_tmp};
         VRAMX_CHECK_DRV(cuLaunchKernel(
-            fn_count_unbound, blocks, 1, 1, 256, 1, 1, 0, copy_stream, args, nullptr));
+            fn_count_unbound, blocks, 1, 1, 256, 1, 1, 0, d2h_stream, args, nullptr));
 #else
-        vramx_count_unbound_kernel<<<blocks, 256u, 0, copy_stream>>>(
+        vramx_count_unbound_kernel<<<blocks, 256u, 0, d2h_stream>>>(
             d_alloc.unbound, d_alloc.num_superslabs, d_unbound_tmp);
 #endif
         uint32_t h_cnt = 0u;
-        d2h_async(&h_cnt, d_unbound_tmp, sizeof(uint32_t), true);
-        sync_copy();
+        d2h_async(&h_cnt, d_unbound_tmp, sizeof(uint32_t), STREAM_D2H);
+        sync_d2h();
         return h_cnt;
     }
 
-    void reclaim_queue_epoch_on_stream(
-            DeferredFreeQueue* (&queues)[2],
-            DeferredFreeEntry* (&entries)[2],
-            uint32_t& active_idx,
+    void reclaim_queue_pair_on_stream(
+            DeferredFreeQueue*& src_q,
+            DeferredFreeEntry*& src_ent,
+            DeferredFreeQueue*& dst_q,
+            DeferredFreeEntry*& dst_ent,
             uint32_t* rec_tmp,
             uint32_t up_to_epoch,
-            bool on_copy_stream,
+            StreamKind sk,
             int wait_compute_slot) {
-        if (queues[0] == nullptr || queues[1] == nullptr || rec_tmp == nullptr) return;
-        if (on_copy_stream) {
-            sync_copy();
+        if (src_q == nullptr || dst_q == nullptr || rec_tmp == nullptr) return;
+        if (sk == STREAM_D2H) {
+            sync_d2h();
+        } else if (sk == STREAM_H2D) {
+            sync_h2d();
         } else if (wait_compute_slot >= 0) {
             wait_compute_event(static_cast<uint32_t>(wait_compute_slot));
         } else {
-            // Drain any recorded compute batch events without touching copy_stream
-            if (compute_pending[0]) wait_compute_event(0u);
-            if (compute_pending[1]) wait_compute_event(1u);
+            for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+                if (compute_pending[s]) wait_compute_event(s);
+            }
             sync_compute();
         }
 
-        uint32_t src_idx = active_idx;
-        uint32_t dst_idx = src_idx ^ 1u;
         DeferredFreeQueue h_src{};
-        d2h_async(&h_src, queues[src_idx], sizeof(DeferredFreeQueue), on_copy_stream);
-        if (on_copy_stream) sync_copy(); else sync_compute();
+        d2h_async(&h_src, src_q, sizeof(DeferredFreeQueue), sk);
+        if (sk == STREAM_D2H) sync_d2h();
+        else if (sk == STREAM_H2D) sync_h2d();
+        else sync_compute();
 
         if (h_src.overflow_errors > 0u) {
             stats.deferred_overflow_errors += h_src.overflow_errors;
         }
         if (h_src.count == 0u) return;
 
-        DeferredFreeQueue h_dst{entries[dst_idx], cfg.deferred_queue_capacity, 0u, 0u};
-        h2d_async(queues[dst_idx], &h_dst, sizeof(DeferredFreeQueue), on_copy_stream);
-        memset_zero_async(rec_tmp, sizeof(uint32_t), on_copy_stream);
+        DeferredFreeQueue h_dst{dst_ent, cfg.deferred_queue_capacity, 0u, 0u};
+        h2d_async(dst_q, &h_dst, sizeof(DeferredFreeQueue), sk);
+        memset_zero_async(rec_tmp, sizeof(uint32_t), sk);
 
         uint32_t blocks = (h_src.count + 255u) / 256u;
         if (blocks == 0u) blocks = 1u;
 #ifdef VRAMX_USE_NVRTC
-        CUstream target_stream = on_copy_stream ? copy_stream : compute_stream;
-        void* args[] = {
-            &d_alloc, &queues[src_idx], &queues[dst_idx], &up_to_epoch, &rec_tmp
-        };
+        CUstream target_stream = pick_stream(sk);
+        void* args[] = {&d_alloc, &src_q, &dst_q, &up_to_epoch, &rec_tmp};
         VRAMX_CHECK_DRV(cuLaunchKernel(
             fn_reclaim, blocks, 1, 1, 256, 1, 1, 0, target_stream, args, nullptr));
 #else
-        cudaStream_t target_stream = on_copy_stream ? copy_stream : compute_stream;
+        cudaStream_t target_stream = pick_stream(sk);
         vramx_reclaim_epoch_kernel<<<blocks, 256u, 0, target_stream>>>(
-            d_alloc, queues[src_idx], queues[dst_idx], up_to_epoch, rec_tmp);
+            d_alloc, src_q, dst_q, up_to_epoch, rec_tmp);
 #endif
         uint32_t h_rec = 0u;
-        d2h_async(&h_rec, rec_tmp, sizeof(uint32_t), on_copy_stream);
+        d2h_async(&h_rec, rec_tmp, sizeof(uint32_t), sk);
         h_src.count = 0u;
         h_src.overflow_errors = 0u;
-        h2d_async(queues[src_idx], &h_src, sizeof(DeferredFreeQueue), on_copy_stream);
-        if (on_copy_stream) sync_copy(); else sync_compute();
+        h2d_async(src_q, &h_src, sizeof(DeferredFreeQueue), sk);
+        if (sk == STREAM_D2H) sync_d2h();
+        else if (sk == STREAM_H2D) sync_h2d();
+        else sync_compute();
 
         stats.reclaimed_slabs += h_rec;
-        active_idx = dst_idx;
+        std::swap(src_q, dst_q);
+        std::swap(src_ent, dst_ent);
     }
 
     void reclaim_deferred_epoch(uint32_t up_to_epoch, int wait_compute_slot = -1) {
-        reclaim_queue_epoch_on_stream(
-            d_df_queues, d_df_entries, active_df_idx, d_reclaimed_tmp,
-            up_to_epoch, false, wait_compute_slot);
+        uint32_t dst = active_df_idx ^ 1u;
+        reclaim_queue_pair_on_stream(
+            d_df_queues[active_df_idx], d_df_entries[active_df_idx],
+            d_df_queues[dst], d_df_entries[dst],
+            d_reclaimed_tmp, up_to_epoch, STREAM_COMPUTE, wait_compute_slot);
+        if (up_to_epoch >= current_epoch) {
+            pending_compute_df_est = 0ull;
+        } else if (pending_compute_df_est > 0ull) {
+            pending_compute_df_est /= 2ull;
+        }
     }
 
-    void reclaim_evict_deferred_on_copy(uint32_t up_to_epoch) {
-        reclaim_queue_epoch_on_stream(
-            d_evict_df_queues, d_evict_df_entries, active_evict_df_idx, d_evict_reclaimed_tmp,
-            up_to_epoch, true, -1);
+    DeferredFreeQueue* d_evict_spill_queue = nullptr;
+    DeferredFreeEntry* d_evict_spill_entries = nullptr;
+
+    void reclaim_evict_slot_on_d2h(uint32_t slot, uint32_t up_to_epoch) {
+        if (d_evict_df_queues[slot] == nullptr || d_evict_spill_queue == nullptr) return;
+        reclaim_queue_pair_on_stream(
+            d_evict_df_queues[slot], d_evict_df_entries[slot],
+            d_evict_spill_queue, d_evict_spill_entries,
+            d_evict_reclaimed_tmp[slot], up_to_epoch, STREAM_D2H, -1);
     }
 
-    // Evict up to `target_pages` cold RES_VRAM_COMPRESSED pages from Zone 2 to Host RAM
-    uint32_t evict_cold_batch(uint32_t target_pages) {
-        uint32_t max_cands = std::min(target_pages, cfg.max_staging_pages);
-        if (cfg.host_pool_bytes == 0ull || cfg.staging_bytes == 0u || max_cands == 0u) return 0u;
+    void reclaim_all_evict_deferred(uint32_t up_to_epoch) {
+        for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+            reclaim_evict_slot_on_d2h(s, up_to_epoch);
+        }
+    }
 
-        std::vector<uint32_t> cand_vpages;
-        cand_vpages.reserve(max_cands);
-        std::vector<std::pair<uint32_t, uint32_t>> deferred_lru;
+    // Cost-weighted Clock-Pro candidate collector: preserves hot promoted pages & active window pins
+    // while prioritizing evicting clean, cold, low-frequency, well-compressed pages/extents.
+    void select_clockpro_eviction_candidates(
+            uint32_t max_cands,
+            uint32_t max_bytes,
+            std::vector<uint32_t>& out_cands,
+            uint32_t& out_planned_bytes) {
+        out_cands.clear();
+        out_planned_bytes = 0u;
+        if (clock_ring.empty() || max_cands == 0u || max_bytes == 0u) return;
 
-        while (!vram_lru.empty() && cand_vpages.size() < max_cands) {
-            auto entry = vram_lru.front();
-            vram_lru.pop_front();
-            uint32_t vp = entry.first;
-            HostPageState& hs = get_page_state(vp);
-            if (hs.last_touch_seq != entry.second) continue; // Superseded by newer touch
-            if (hs.residency != RES_VRAM_COMPRESSED) continue;
-            if (hs.pinned_window > 0u) {
-                deferred_lru.push_back(entry);
+        struct ColdCand {
+            uint64_t score;
+            uint32_t vp;
+            uint16_t bursts;
+        };
+
+        std::vector<ColdCand> pool;
+        std::vector<uint32_t> deferred_keep;
+        uint32_t desired_pool = std::min<uint32_t>(
+            static_cast<uint32_t>(clock_ring.size()),
+            max_cands * 2u + 512u);
+
+        for (int pass = 0; pass < 3 && pool.size() < max_cands && !clock_ring.empty(); ++pass) {
+            size_t scan_limit = clock_ring.size();
+            for (size_t s = 0; s < scan_limit; ++s) {
+                uint32_t vp = clock_ring.front();
+                clock_ring.pop_front();
+                HostPageState& hs = get_page_state(vp);
+                if (hs.residency != RES_VRAM_COMPRESSED || (hs.clock_flags & kClockFlagEvicting)) {
+                    if (hs.clock_flags & kClockFlagHot) {
+                        if (hot_in_clock_count > 0u) hot_in_clock_count--;
+                    }
+                    hs.clock_flags &= ~(kClockFlagInClock | kClockFlagHot);
+                    continue;
+                }
+                if (hs.pinned_window > 0u) {
+                    deferred_keep.push_back(vp);
+                    continue;
+                }
+
+                bool is_hot = (hs.clock_flags & kClockFlagHot) != 0u;
+                bool has_ref = (hs.clock_flags & kClockFlagRef) != 0u;
+                if (is_hot) {
+                    if (pass < 2 && hot_in_clock_count <= target_hot_pages) {
+                        deferred_keep.push_back(vp);
+                        continue;
+                    }
+                    if (has_ref && pass < 2) {
+                        hs.clock_flags &= ~kClockFlagRef;
+                        deferred_keep.push_back(vp);
+                        continue;
+                    }
+                    if (hot_in_clock_count > target_hot_pages && !has_ref && pass < 2) {
+                        // Demote unreferenced excess hot page to cold with a second chance
+                        hs.clock_flags &= ~kClockFlagHot;
+                        if (hot_in_clock_count > 0u) hot_in_clock_count--;
+                        deferred_keep.push_back(vp);
+                        continue;
+                    }
+                    if (pass < 2) {
+                        deferred_keep.push_back(vp);
+                        continue;
+                    }
+                } else if (has_ref && pass == 0) {
+                    hs.clock_flags &= ~kClockFlagRef;
+                    deferred_keep.push_back(vp);
+                    continue;
+                }
+
+                uint64_t hot_tier = (hs.clock_flags & kClockFlagHot) ? 1ull : 0ull;
+                uint64_t dirty_tier = static_cast<uint64_t>(hs.dirty_flushes);
+                uint64_t freq_tier = static_cast<uint64_t>(hs.access_freq);
+                uint64_t burst_tier = static_cast<uint64_t>(hs.quantized_bursts);
+                uint64_t score = (hot_tier << 56) | (dirty_tier << 48) | (freq_tier << 40) |
+                                 (burst_tier << 28) |
+                                 (static_cast<uint64_t>(hs.last_touch_seq) & 0x0FFFFFFFull);
+                pool.push_back(ColdCand{score, vp, hs.quantized_bursts});
+                if (pool.size() >= desired_pool && pass == 0) break;
+            }
+            for (uint32_t kvp : deferred_keep) {
+                clock_ring.push_back(kvp);
+            }
+            deferred_keep.clear();
+        }
+
+        if (pool.empty()) return;
+
+        std::sort(pool.begin(), pool.end(), [](const ColdCand& a, const ColdCand& b) {
+            if (a.score != b.score) return a.score < b.score;
+            return a.vp < b.vp;
+        });
+
+        out_cands.reserve(std::min<size_t>(pool.size(), max_cands));
+        size_t i = 0;
+        for (; i < pool.size() && out_cands.size() < max_cands; ++i) {
+            uint32_t bytes = static_cast<uint32_t>(pool[i].bursts) * VRAMX_BURST_BYTES;
+            if (bytes == 0u) bytes = VRAMX_PAGE_BYTES;
+            if (out_planned_bytes + bytes > max_bytes) {
+                if (!out_cands.empty()) break;
                 continue;
             }
-            cand_vpages.push_back(vp);
+            uint32_t vp = pool[i].vp;
+            HostPageState& hs = get_page_state(vp);
+            hs.clock_flags &= ~kClockFlagInClock;
+            if (hs.clock_flags & kClockFlagHot) {
+                hs.clock_flags &= ~kClockFlagHot;
+                if (hot_in_clock_count > 0u) hot_in_clock_count--;
+            }
+            hs.clock_flags |= kClockFlagEvicting;
+            out_cands.push_back(vp);
+            out_planned_bytes += bytes;
         }
-        // Preserve active window LRU entries
-        for (auto it = deferred_lru.rbegin(); it != deferred_lru.rend(); ++it) {
-            vram_lru.push_front(*it);
+
+        // Return unselected cold candidates cleanly into clock_ring
+        for (size_t j = 0; j < pool.size(); ++j) {
+            if (j < i && (get_page_state(pool[j].vp).clock_flags & kClockFlagEvicting)) continue;
+            clock_ring.push_back(pool[j].vp);
         }
-        if (cand_vpages.empty()) return 0u;
+    }
 
-        uint32_t n_cands = static_cast<uint32_t>(cand_vpages.size());
-        h2d_async(d_cand_vpages, cand_vpages.data(), n_cands * sizeof(uint32_t), true);
-        uint32_t zero_u = 0u;
-        h2d_async(d_evict_used_bytes, &zero_u, sizeof(uint32_t), true);
+    uint32_t finish_evict_slot(uint32_t slot) {
+        PendingEvictBatch& pb = pending_evicts[slot];
+        if (!pb.active) return 0u;
+        wait_d2h_event(slot);
 
-        uint32_t warps_per_blk = 4u;
-        uint32_t blocks = (n_cands + warps_per_blk - 1u) / warps_per_blk;
-#ifdef VRAMX_USE_NVRTC
-        void* args_pack[] = {
-            &d_cand_vpages, &n_cands, &d_pte_table, &d_alloc.zone2_base,
-            &d_evict_staging, &cfg.staging_bytes, &d_evict_used_bytes, &d_evict_meta
-        };
-        VRAMX_CHECK_DRV(cuLaunchKernel(
-            fn_evict_pack, blocks, 1, 1, 128, 1, 1, 0, copy_stream, args_pack, nullptr));
-#else
-        vramx_evict_measure_and_pack_kernel<<<blocks, 128u, 0, copy_stream>>>(
-            d_cand_vpages, n_cands, d_pte_table, d_alloc.zone2_base,
-            d_evict_staging, cfg.staging_bytes, d_evict_used_bytes, d_evict_meta);
-#endif
+        uint32_t n_cands = pb.n_cands;
+        uint32_t h_used_bytes = *h_evict_used_bytes[slot];
+        uint32_t bulk_bytes = std::min(h_used_bytes, effective_evict_staging_bytes);
+        if (bulk_bytes > pb.planned_bytes) {
+            // Direct Zone 2 page exceeded estimated burst size: top-up D2H tail safely
+            d2h_async(
+                h_evict_staging[slot] + pb.planned_bytes,
+                d_evict_staging[slot] + pb.planned_bytes,
+                bulk_bytes - pb.planned_bytes,
+                STREAM_D2H);
+            sync_d2h();
+        }
 
-        uint32_t h_used_bytes = 0u;
-        d2h_async(h_evict_meta, d_evict_meta, n_cands * sizeof(EvictMeta), true);
-        d2h_async(&h_used_bytes, d_evict_used_bytes, sizeof(uint32_t), true);
-        sync_copy();
+        if (bulk_bytes > 0u) {
+            stats.pcie_d2h_ops++;
+            stats.pcie_d2h_bytes += bulk_bytes;
+            stats.bulk_d2h_transfers++;
+            stats.bulk_d2h_bytes += bulk_bytes;
+        }
 
-        uint32_t bulk_bytes = std::min(h_used_bytes, cfg.staging_bytes);
-        if (bulk_bytes == 0u) return 0u;
-
-        // ONE bulk D2H DMA into pinned staging buffer
-        d2h_async(h_evict_staging, d_evict_staging, bulk_bytes, true);
-        sync_copy();
-        stats.bulk_d2h_transfers++;
-        stats.bulk_d2h_bytes += bulk_bytes;
-
-        std::vector<EvictCommitOp> commits;
-        commits.reserve(n_cands);
+        uint32_t n_commits = 0u;
         std::vector<uint32_t> overflow_requeue;
-
         for (uint32_t i = 0u; i < n_cands; ++i) {
-            const EvictMeta& em = h_evict_meta[i];
+            const EvictMeta& em = h_evict_meta[slot][i];
+            HostPageState& hs = get_page_state(em.vpage_id);
+            hs.clock_flags &= ~kClockFlagEvicting;
+
             if (em.quantized_bursts == 0u) {
-                HostPageState& hs = get_page_state(em.vpage_id);
                 if (em.staging_byte_offset == 0xFFFFFFFEu) {
                     if (hs.residency == RES_VRAM_COMPRESSED) {
                         hs.residency = RES_ZERO_ELIDED;
                         hs.quantized_bursts = 0u;
                     }
                 } else if (hs.residency == RES_VRAM_COMPRESSED) {
-                    // Staging filled before this candidate; requeue if still VRAM_COMPRESSED
                     overflow_requeue.push_back(em.vpage_id);
                 }
+                continue;
+            }
+            if (em.staging_byte_offset + em.quantized_bursts * VRAMX_BURST_BYTES > bulk_bytes) {
+                overflow_requeue.push_back(em.vpage_id);
                 continue;
             }
             uint64_t h_slab = host_pool.alloc_host_slab(em.quantized_bursts);
             if (h_slab == UINT64_MAX) {
                 stats.runtime_errors++;
                 std::fprintf(stderr, "[vramx] Pinned HostSlabPool exhausted!\n");
-                break;
+                overflow_requeue.push_back(em.vpage_id);
+                continue;
             }
             uint32_t copy_bytes = em.quantized_bursts * VRAMX_BURST_BYTES;
             std::memcpy(
                 host_pool.ptr_from_idx(h_slab),
-                h_evict_staging + em.staging_byte_offset,
+                h_evict_staging[slot] + em.staging_byte_offset,
                 copy_bytes);
 
             VramxPTE new_pte = VramxPTE::make_host_backed(
                 h_slab, em.quantized_bursts, static_cast<VramxCodec>(em.codec), false);
-            commits.push_back(EvictCommitOp{em.vpage_id, new_pte});
+            h_evict_commit_ops[slot][n_commits++] = EvictCommitOp{em.vpage_id, new_pte};
 
-            HostPageState& hs = get_page_state(em.vpage_id);
             hs.residency = RES_HOST_BACKED;
             hs.codec = static_cast<uint8_t>(em.codec);
             hs.quantized_bursts = static_cast<uint16_t>(em.quantized_bursts);
             hs.host_slab_idx_32B = h_slab;
+            record_ghost_eviction(em.vpage_id, hs);
             host_backed_count++;
         }
 
         for (uint32_t vp : overflow_requeue) {
             HostPageState& hs = get_page_state(vp);
-            touch_vram_lru(vp, hs);
+            if (hs.residency == RES_VRAM_COMPRESSED && !(hs.clock_flags & kClockFlagInClock)) {
+                hs.clock_flags |= kClockFlagInClock;
+                clock_ring.push_back(vp);
+            }
         }
 
-        if (commits.empty()) return 0u;
-
-        uint32_t n_commits = static_cast<uint32_t>(commits.size());
-        h2d_async(d_evict_commit_ops, commits.data(), n_commits * sizeof(EvictCommitOp), true);
-        uint32_t c_blocks = (n_commits + 255u) / 256u;
-        DeferredFreeQueue* evict_dfq = (d_evict_df_queues[active_evict_df_idx] != nullptr)
-            ? d_evict_df_queues[active_evict_df_idx]
-            : d_df_queues[active_df_idx];
+        if (n_commits > 0u) {
+            h2d_async(
+                d_evict_commit_ops[slot], h_evict_commit_ops[slot],
+                n_commits * sizeof(EvictCommitOp), STREAM_D2H);
+            uint32_t c_blocks = (n_commits + 255u) / 256u;
+            DeferredFreeQueue* evict_dfq = d_evict_df_queues[slot];
 #ifdef VRAMX_USE_NVRTC
-        void* args_com[] = {
-            &d_evict_commit_ops, &n_commits, &d_pte_table,
-            &evict_dfq, &current_epoch
-        };
-        VRAMX_CHECK_DRV(cuLaunchKernel(
-            fn_commit_evict, c_blocks, 1, 1, 256, 1, 1, 0, copy_stream, args_com, nullptr));
+            void* args_com[] = {
+                &d_evict_commit_ops[slot], &n_commits, &d_pte_table,
+                &evict_dfq, &pb.target_epoch
+            };
+            VRAMX_CHECK_DRV(cuLaunchKernel(
+                fn_commit_evict, c_blocks, 1, 1, 256, 1, 1, 0, d2h_stream, args_com, nullptr));
 #else
-        vramx_commit_evicted_ptes_kernel<<<c_blocks, 256u, 0, copy_stream>>>(
-            d_evict_commit_ops, n_commits, d_pte_table,
-            evict_dfq, current_epoch);
+            vramx_commit_evicted_ptes_kernel<<<c_blocks, 256u, 0, d2h_stream>>>(
+                d_evict_commit_ops[slot], n_commits, d_pte_table, evict_dfq, pb.target_epoch);
 #endif
-        sync_copy();
-        stats.host_evictions += n_commits;
+            stats.host_evictions += n_commits;
+            reclaim_evict_slot_on_d2h(slot, current_epoch);
+        }
+
+        pb.active = false;
+        pb.cand_vpages.clear();
         return n_commits;
     }
 
-    // Decoupled Zone 2 headroom maintenance: operates strictly on copy_stream + dedicated eviction
-    // DeferredFreeQueue while Batch b executes concurrently on compute_stream (never calls full
-    // sync_compute() unless cold eviction is exhausted and a specific pending compute event must settle).
+    uint32_t settle_all_pending_evicts() {
+        uint32_t tot = 0u;
+        for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+            tot += finish_evict_slot(s);
+        }
+        return tot;
+    }
+
+    bool launch_evict_slot_async(uint32_t target_pages, uint32_t slot, int wait_compute_slot) {
+        if (cfg.host_pool_bytes == 0ull || effective_evict_staging_bytes == 0u) return false;
+        uint32_t max_cands = std::min(target_pages, cfg.max_staging_pages);
+        if (max_cands == 0u) return false;
+
+        if (pending_evicts[slot].active) {
+            finish_evict_slot(slot);
+        }
+
+        std::vector<uint32_t> cand_vpages;
+        uint32_t planned_bytes = 0u;
+        select_clockpro_eviction_candidates(
+            max_cands, effective_evict_staging_bytes, cand_vpages, planned_bytes);
+        if (cand_vpages.empty() || planned_bytes == 0u) return false;
+
+        uint32_t n_cands = static_cast<uint32_t>(cand_vpages.size());
+        std::memcpy(h_cand_vpages[slot], cand_vpages.data(), n_cands * sizeof(uint32_t));
+
+        if (wait_compute_slot >= 0) {
+            d2h_wait_on_compute_event(static_cast<uint32_t>(wait_compute_slot));
+        }
+
+        h2d_async(d_cand_vpages[slot], h_cand_vpages[slot], n_cands * sizeof(uint32_t), STREAM_D2H);
+        memset_zero_async(d_evict_used_bytes[slot], sizeof(uint32_t), STREAM_D2H);
+
+        uint32_t warps_per_blk = 4u;
+        uint32_t blocks = (n_cands + warps_per_blk - 1u) / warps_per_blk;
+#ifdef VRAMX_USE_NVRTC
+        void* args_pack[] = {
+            &d_cand_vpages[slot], &n_cands, &d_pte_table, &d_alloc.zone2_base,
+            &d_evict_staging[slot], &effective_evict_staging_bytes,
+            &d_evict_used_bytes[slot], &d_evict_meta[slot]
+        };
+        VRAMX_CHECK_DRV(cuLaunchKernel(
+            fn_evict_pack, blocks, 1, 1, 128, 1, 1, 0, d2h_stream, args_pack, nullptr));
+#else
+        vramx_evict_measure_and_pack_kernel<<<blocks, 128u, 0, d2h_stream>>>(
+            d_cand_vpages[slot], n_cands, d_pte_table, d_alloc.zone2_base,
+            d_evict_staging[slot], effective_evict_staging_bytes,
+            d_evict_used_bytes[slot], d_evict_meta[slot]);
+#endif
+
+        d2h_async(h_evict_meta[slot], d_evict_meta[slot], n_cands * sizeof(EvictMeta), STREAM_D2H);
+        d2h_async(h_evict_used_bytes[slot], d_evict_used_bytes[slot], sizeof(uint32_t), STREAM_D2H);
+        d2h_async(h_evict_staging[slot], d_evict_staging[slot], planned_bytes, STREAM_D2H);
+
+#ifdef VRAMX_USE_NVRTC
+        VRAMX_CHECK_DRV(cuEventRecord(d2h_done[slot], d2h_stream));
+#else
+        VRAMX_CHECK_RT(cudaEventRecord(d2h_done[slot], d2h_stream));
+#endif
+        d2h_pending[slot] = true;
+        pending_evicts[slot].active = true;
+        pending_evicts[slot].planned_bytes = planned_bytes;
+        pending_evicts[slot].n_cands = n_cands;
+        pending_evicts[slot].target_epoch = current_epoch;
+        pending_evicts[slot].cand_vpages = std::move(cand_vpages);
+        return true;
+    }
+
+    uint32_t evict_cold_batch(uint32_t target_pages) {
+        uint32_t s = next_evict_slot;
+        next_evict_slot = (next_evict_slot + 1u) % kPipelineDepth;
+        if (!launch_evict_slot_async(target_pages, s, -1)) {
+            return finish_evict_slot(s);
+        }
+        return finish_evict_slot(s);
+    }
+
+    // Decoupled Zone 2 headroom maintenance: drains any async D2H evictions first,
+    // operating on d2h_stream without unnecessarily stalling compute_stream.
     void ensure_zone2_headroom(uint32_t min_free_superslabs, int active_compute_slot = -1) {
-        uint32_t target = std::max(min_free_superslabs, cfg.zone2_low_superslab_watermark);
-        if (target >= cfg.zone2_superslabs) target = cfg.zone2_superslabs / 2u;
+        uint32_t pending_h2d = 0u;
+        for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+            if (h2d_pending[s]) pending_h2d += inflight_h2d_slabs[s];
+        }
+        uint32_t target = std::max(min_free_superslabs + pending_h2d, cfg.zone2_low_superslab_watermark);
+        if (target >= cfg.zone2_superslabs) {
+            sync_h2d();
+            target = std::max(min_free_superslabs, cfg.zone2_low_superslab_watermark);
+            if (target >= cfg.zone2_superslabs) target = cfg.zone2_superslabs / 2u;
+        }
 
-        // First drain any already-queued copy-stream eviction frees without touching compute_stream
-        reclaim_evict_deferred_on_copy(current_epoch);
-        uint32_t free_ss = query_free_superslabs_now();
-        if (free_ss >= target) return;
+        // First settle any already-launched async D2H eviction batch(es)
+        if (settle_all_pending_evicts() > 0u) {
+            uint32_t free_after_settle = query_free_superslabs_now();
+            if (free_after_settle >= target) return;
+        } else {
+            reclaim_all_evict_deferred(current_epoch);
+            uint32_t free_ss = query_free_superslabs_now();
+            if (free_ss >= target) return;
+        }
 
-        // Only touch compute_stream's deferred queue immediately if no active compute batch is running
         if (active_compute_slot < 0) {
             reclaim_deferred_epoch(current_epoch, -1);
-            free_ss = query_free_superslabs_now();
+            uint32_t free_ss = query_free_superslabs_now();
             if (free_ss >= target) return;
         }
 
         for (int attempt = 0; attempt < 64; ++attempt) {
             uint32_t evicted = evict_cold_batch(cfg.max_staging_pages);
             if (evicted > 0u) {
-                reclaim_evict_deferred_on_copy(current_epoch);
-                free_ss = query_free_superslabs_now();
+                uint32_t free_ss = query_free_superslabs_now();
                 if (free_ss >= target) break;
                 continue;
             }
             if (active_compute_slot >= 0) {
-                // Only synchronize the specific completed-batch event as a last resort
                 reclaim_deferred_epoch(current_epoch, active_compute_slot);
                 active_compute_slot = -1;
-                free_ss = query_free_superslabs_now();
+                uint32_t free_ss = query_free_superslabs_now();
                 if (free_ss >= target) break;
                 continue;
             }
@@ -769,9 +1229,8 @@ struct Runtime::Impl {
         }
     }
 
-    // Execute batched vramx_flush_zone1_to_zone2_kernel across `ops`.
-    // Zero steady-state probe overhead: once initial 256-page probes settle (`probe_done`),
-    // skips per-page buffer lookups, chunk splitting, and extra headroom/reclaim calls.
+    // Execute batched Zone 1->Zone 2 flushes, coalescing sequential frames into 64/256 KB
+    // FlushExtentOp runs alongside isolated 4 KB scalar FlushOp fallback.
     void execute_flush_ops(
             std::vector<FlushOp>& ops,
             const std::vector<uint32_t>* flush_frames,
@@ -793,11 +1252,11 @@ struct Runtime::Impl {
 
         uint32_t cap = std::max(256u, flush_ops_cap);
         std::vector<FlushResult> h_results(total_ops);
+        std::vector<uint32_t> chunk_res_idx;
         BufferDesc* cached_bd = nullptr;
 
         uint32_t off = 0u;
         while (off < total_ops) {
-            // Split at most ONE 256-page probe chunk per buffer while any probe is unsettled
             bool probe_small = false;
             if (any_probe_pending && (total_ops - off > 256u)) {
                 BufferDesc* bd0 = find_buffer_for_vpage_cached(ops[off].vpage_id, cached_bd);
@@ -822,35 +1281,113 @@ struct Runtime::Impl {
                 }
             }
 
-            h2d_async(d_flush_ops, ops.data() + off, chunk * sizeof(FlushOp), false);
-            memset_zero_async(d_fail_tmp, sizeof(uint32_t), false);
-
-            uint32_t warps_per_blk = 4u;
-            uint32_t blocks = (chunk + warps_per_blk - 1u) / warps_per_blk;
-#ifdef VRAMX_USE_NVRTC
-            void* args[] = {
-                &d_alloc, &d_flush_ops, &chunk, &d_pte_table, &src_stage_base,
-                &d_flush_results, &d_df_queues[active_df_idx], &d_fail_tmp
+            // Pack contiguous runs into FlushExtentOp (>=2 pages up to ExtentHint) vs scalar FlushOp
+            uint32_t n_scalar = 0u;
+            uint32_t n_ext = 0u;
+            chunk_res_idx.resize(chunk);
+            struct PendingExtRec {
+                uint32_t start_k;
+                uint32_t count;
             };
-            VRAMX_CHECK_DRV(cuLaunchKernel(
-                fn_flush, blocks, 1, 1, 128, 1, 1, 0, compute_stream, args, nullptr));
+            std::vector<PendingExtRec> ext_recs;
+            std::vector<uint32_t> scalar_k;
+
+            uint32_t k = 0u;
+            while (k < chunk) {
+                BufferDesc* bd = find_buffer_for_vpage_cached(ops[off + k].vpage_id, cached_bd);
+                uint32_t max_grain = (bd != nullptr) ? extent_pages_for_buffer(*bd) : 1u;
+                uint32_t run = 1u;
+                if (max_grain >= 2u) {
+                    while (k + run < chunk && run < max_grain &&
+                           ops[off + k + run].vpage_id == ops[off + k + run - 1u].vpage_id + 1u &&
+                           ops[off + k + run].zone1_frame == ops[off + k + run - 1u].zone1_frame + 1u &&
+                           ops[off + k + run].domain == ops[off + k].domain &&
+                           ops[off + k + run].hint == ops[off + k].hint) {
+                        BufferDesc* bd_n = find_buffer_for_vpage_cached(ops[off + k + run].vpage_id, cached_bd);
+                        if (bd_n != bd) break;
+                        run++;
+                    }
+                }
+                if (run >= 2u) {
+                    ext_recs.push_back(PendingExtRec{k, run});
+                    n_ext++;
+                } else {
+                    scalar_k.push_back(k);
+                    n_scalar++;
+                }
+                k += run;
+            }
+
+            for (uint32_t si = 0u; si < n_scalar; ++si) {
+                uint32_t sk = scalar_k[si];
+                h_flush_ops[si] = ops[off + sk];
+                chunk_res_idx[sk] = si;
+            }
+            uint32_t res_cursor = n_scalar;
+            for (uint32_t ei = 0u; ei < n_ext; ++ei) {
+                const PendingExtRec& er = ext_recs[ei];
+                const FlushOp& base_op = ops[off + er.start_k];
+                h_flush_extents[ei] = FlushExtentOp{
+                    PageExtent{base_op.vpage_id, er.count},
+                    base_op.zone1_frame,
+                    base_op.domain,
+                    base_op.epoch,
+                    base_op.hint,
+                    res_cursor
+                };
+                for (uint32_t p = 0u; p < er.count; ++p) {
+                    chunk_res_idx[er.start_k + p] = res_cursor + p;
+                }
+                res_cursor += er.count;
+            }
+
+            memset_zero_async(d_fail_tmp, sizeof(uint32_t), STREAM_COMPUTE);
+            if (n_scalar > 0u) {
+                h2d_async(d_flush_ops, h_flush_ops, n_scalar * sizeof(FlushOp), STREAM_COMPUTE);
+                uint32_t warps_per_blk = 4u;
+                uint32_t blocks = (n_scalar + warps_per_blk - 1u) / warps_per_blk;
+#ifdef VRAMX_USE_NVRTC
+                void* args[] = {
+                    &d_alloc, &d_flush_ops, &n_scalar, &d_pte_table, &src_stage_base,
+                    &d_flush_results, &d_df_queues[active_df_idx], &d_fail_tmp
+                };
+                VRAMX_CHECK_DRV(cuLaunchKernel(
+                    fn_flush, blocks, 1, 1, 128, 1, 1, 0, compute_stream, args, nullptr));
 #else
-            vramx_flush_zone1_to_zone2_kernel<<<blocks, 128u, 0, compute_stream>>>(
-                d_alloc, d_flush_ops, chunk, d_pte_table, src_stage_base,
-                d_flush_results, d_df_queues[active_df_idx], d_fail_tmp);
+                vramx_flush_zone1_to_zone2_kernel<<<blocks, 128u, 0, compute_stream>>>(
+                    d_alloc, d_flush_ops, n_scalar, d_pte_table, src_stage_base,
+                    d_flush_results, d_df_queues[active_df_idx], d_fail_tmp);
 #endif
+            }
+            if (n_ext > 0u) {
+                h2d_async(d_flush_extents, h_flush_extents, n_ext * sizeof(FlushExtentOp), STREAM_COMPUTE);
+#ifdef VRAMX_USE_NVRTC
+                void* args_e[] = {
+                    &d_alloc, &d_flush_extents, &n_ext, &d_pte_table, &src_stage_base,
+                    &d_flush_results, &d_df_queues[active_df_idx], &d_fail_tmp
+                };
+                VRAMX_CHECK_DRV(cuLaunchKernel(
+                    fn_flush_extent, n_ext, 1, 1, 256, 1, 1, 0, compute_stream, args_e, nullptr));
+#else
+                vramx_flush_extents_to_zone2_kernel<<<n_ext, 256u, 0, compute_stream>>>(
+                    d_alloc, d_flush_extents, n_ext, d_pte_table, src_stage_base,
+                    d_flush_results, d_df_queues[active_df_idx], d_fail_tmp);
+#endif
+            }
+
             uint32_t h_fail = 0u;
-            d2h_async(&h_fail, d_fail_tmp, sizeof(uint32_t), false);
-            d2h_async(h_results.data() + off, d_flush_results, chunk * sizeof(FlushResult), false);
+            d2h_async(&h_fail, d_fail_tmp, sizeof(uint32_t), STREAM_COMPUTE);
+            d2h_async(h_flush_results, d_flush_results, chunk * sizeof(FlushResult), STREAM_COMPUTE);
             sync_compute();
             if (h_fail > 0u) {
                 stats.runtime_errors += h_fail;
             }
 
-            for (uint32_t k = 0u; k < chunk; ++k) {
-                uint32_t i = off + k;
+            for (uint32_t k_i = 0u; k_i < chunk; ++k_i) {
+                uint32_t i = off + k_i;
                 uint32_t vp = ops[i].vpage_id;
-                const FlushResult& fr = h_results[i];
+                const FlushResult& fr = h_flush_results[chunk_res_idx[k_i]];
+                h_results[i] = fr;
                 if (fr.alloc_failed != 0u) continue;
 
                 HostPageState& hs = get_page_state(vp);
@@ -859,7 +1396,7 @@ struct Runtime::Impl {
                 hs.quantized_bursts = static_cast<uint16_t>(fr.bursts);
                 hs.zone1_frame = UINT32_MAX;
                 if (fr.residency == RES_VRAM_COMPRESSED) {
-                    touch_vram_lru(vp, hs);
+                    touch_clockpro(vp, hs, cur_submit_batch_id, true);
                 }
                 if (any_probe_pending) {
                     record_flush_hint_feedback(vp, fr, cached_bd);
@@ -891,6 +1428,14 @@ struct Runtime::Impl {
             }
         }
         reclaim_deferred_epoch(current_epoch);
+        if (release_zone1_frames && cfg.zone1_frames > 0u &&
+            free_zone1_frames.size() == cfg.zone1_frames) {
+            // Keep completely free stack strictly contiguous ascending for next extent checkout
+            free_zone1_frames.clear();
+            for (uint32_t f = cfg.zone1_frames; f > 0u; --f) {
+                free_zone1_frames.push_back(f - 1u);
+            }
+        }
     }
 
     void flush_zone1_internal(bool unpinned_only) {
@@ -921,12 +1466,20 @@ struct Runtime::Impl {
     void init_virtualized_pools() {
         if (virtual_pools_initialized) return;
 
+        effective_evict_staging_bytes =
+            (cfg.host_pool_bytes > 0ull && cfg.staging_bytes > 0u && cfg.max_staging_pages > 0u)
+            ? ((cfg.evict_staging_bytes > 0u) ? cfg.evict_staging_bytes : cfg.staging_bytes)
+            : 0u;
+
         if (cfg.enable_native_fast_path) {
             size_t cur_free = 0ull, cur_tot = 0ull;
             query_vram_info(cur_free, cur_tot);
             size_t margin = std::max<size_t>(cfg.native_headroom_margin_bytes, 256ULL << 20);
             size_t pte_bytes = static_cast<size_t>(cfg.max_virtual_pages) * sizeof(VramxPTE);
-            size_t stage_bytes = static_cast<size_t>(cfg.staging_bytes) * 3ull + (48ULL << 20);
+            size_t stage_bytes =
+                static_cast<size_t>(cfg.staging_bytes) * kPipelineDepth +
+                static_cast<size_t>(effective_evict_staging_bytes) * kPipelineDepth +
+                (32ULL << 20);
             size_t z1_bytes = static_cast<size_t>(cfg.zone1_frames) * VRAMX_PAGE_BYTES;
             if (cfg.zone1_frames > 32768u && cur_free < margin + pte_bytes + z1_bytes + stage_bytes + (512ULL << 20)) {
                 cfg.zone1_frames = 32768u;
@@ -975,42 +1528,70 @@ struct Runtime::Impl {
         memset_zero(d_fail_tmp, sizeof(uint32_t));
 
         if (cfg.host_pool_bytes > 0ull && cfg.staging_bytes > 0u && cfg.max_staging_pages > 0u) {
-            for (int i = 0; i < 2; ++i) {
-                d_evict_df_entries[i] = dev_alloc<DeferredFreeEntry>(cfg.deferred_queue_capacity);
-                d_evict_df_queues[i] = dev_alloc<DeferredFreeQueue>(1);
-                DeferredFreeQueue h_q{d_evict_df_entries[i], cfg.deferred_queue_capacity, 0u, 0u};
-                h2d_sync(d_evict_df_queues[i], &h_q, sizeof(DeferredFreeQueue));
+            for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+                d_evict_df_entries[s] = dev_alloc<DeferredFreeEntry>(cfg.deferred_queue_capacity);
+                d_evict_df_queues[s] = dev_alloc<DeferredFreeQueue>(1);
+                DeferredFreeQueue h_q{d_evict_df_entries[s], cfg.deferred_queue_capacity, 0u, 0u};
+                h2d_sync(d_evict_df_queues[s], &h_q, sizeof(DeferredFreeQueue));
+                d_evict_reclaimed_tmp[s] = dev_alloc<uint32_t>(1);
             }
-            active_evict_df_idx = 0u;
-            d_evict_reclaimed_tmp = dev_alloc<uint32_t>(1);
+            d_evict_spill_entries = dev_alloc<DeferredFreeEntry>(cfg.deferred_queue_capacity);
+            d_evict_spill_queue = dev_alloc<DeferredFreeQueue>(1);
+            DeferredFreeQueue h_sq{d_evict_spill_entries, cfg.deferred_queue_capacity, 0u, 0u};
+            h2d_sync(d_evict_spill_queue, &h_sq, sizeof(DeferredFreeQueue));
         }
 
         if (cfg.staging_bytes > 0u && cfg.max_staging_pages > 0u) {
-            for (int i = 0; i < 2; ++i) {
-                h_prefetch_staging[i] = static_cast<uint8_t*>(host_pinned_alloc(cfg.staging_bytes));
-                d_prefetch_staging[i] = dev_alloc<uint8_t>(cfg.staging_bytes);
-                h_prefetch_meta[i] = static_cast<PrefetchMeta*>(
+            for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+                h_prefetch_staging[s] = static_cast<uint8_t*>(host_pinned_alloc(cfg.staging_bytes));
+                d_prefetch_staging[s] = dev_alloc<uint8_t>(cfg.staging_bytes);
+                h_prefetch_meta[s] = static_cast<PrefetchMeta*>(
                     host_pinned_alloc(cfg.max_staging_pages * sizeof(PrefetchMeta)));
-                d_prefetch_meta[i] = dev_alloc<PrefetchMeta>(cfg.max_staging_pages);
+                d_prefetch_meta[s] = dev_alloc<PrefetchMeta>(cfg.max_staging_pages);
             }
         }
 
         uint32_t min_flush_cap = 4096u;
-        checkout_ops_cap = (cfg.zone1_frames > 0u) ? std::max(min_flush_cap, cfg.zone1_frames) : 0u;
-        d_checkout_ops = dev_alloc<CheckoutOp>(checkout_ops_cap);
+        uint32_t batch_checkout_cap = std::max(min_flush_cap, cfg.zone1_frames / 2u + 256u);
+        checkout_ops_cap = (cfg.zone1_frames > 0u) ? batch_checkout_cap : 0u;
+        if (checkout_ops_cap > 0u) {
+            for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+                h_checkout_ops[s] = static_cast<CheckoutOp*>(
+                    host_pinned_alloc(checkout_ops_cap * sizeof(CheckoutOp)));
+                d_checkout_ops[s] = dev_alloc<CheckoutOp>(checkout_ops_cap);
+                h_checkout_extents[s] = static_cast<CheckoutExtentOp*>(
+                    host_pinned_alloc(checkout_ops_cap * sizeof(CheckoutExtentOp)));
+                d_checkout_extents[s] = dev_alloc<CheckoutExtentOp>(checkout_ops_cap);
+            }
+        }
+
         flush_ops_cap = (cfg.zone1_frames > 0u) ? std::max(min_flush_cap, cfg.zone1_frames) : min_flush_cap;
+        h_flush_ops = static_cast<FlushOp*>(
+            host_pinned_alloc(flush_ops_cap * sizeof(FlushOp)));
         d_flush_ops = dev_alloc<FlushOp>(flush_ops_cap);
+        h_flush_extents = static_cast<FlushExtentOp*>(
+            host_pinned_alloc(flush_ops_cap * sizeof(FlushExtentOp)));
+        d_flush_extents = dev_alloc<FlushExtentOp>(flush_ops_cap);
+        h_flush_results = static_cast<FlushResult*>(
+            host_pinned_alloc(flush_ops_cap * sizeof(FlushResult)));
         d_flush_results = dev_alloc<FlushResult>(flush_ops_cap);
 
-        if (cfg.host_pool_bytes > 0ull && cfg.staging_bytes > 0u && cfg.max_staging_pages > 0u) {
-            h_evict_staging = static_cast<uint8_t*>(host_pinned_alloc(cfg.staging_bytes));
-            d_evict_staging = dev_alloc<uint8_t>(cfg.staging_bytes);
-            h_evict_meta = static_cast<EvictMeta*>(
-                host_pinned_alloc(cfg.max_staging_pages * sizeof(EvictMeta)));
-            d_evict_meta = dev_alloc<EvictMeta>(cfg.max_staging_pages);
-            d_cand_vpages = dev_alloc<uint32_t>(cfg.max_staging_pages);
-            d_evict_used_bytes = dev_alloc<uint32_t>(1);
-            d_evict_commit_ops = dev_alloc<EvictCommitOp>(cfg.max_staging_pages);
+        if (cfg.host_pool_bytes > 0ull && effective_evict_staging_bytes > 0u && cfg.max_staging_pages > 0u) {
+            for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+                h_evict_staging[s] = static_cast<uint8_t*>(host_pinned_alloc(effective_evict_staging_bytes));
+                d_evict_staging[s] = dev_alloc<uint8_t>(effective_evict_staging_bytes);
+                h_evict_meta[s] = static_cast<EvictMeta*>(
+                    host_pinned_alloc(cfg.max_staging_pages * sizeof(EvictMeta)));
+                d_evict_meta[s] = dev_alloc<EvictMeta>(cfg.max_staging_pages);
+                h_cand_vpages[s] = static_cast<uint32_t*>(
+                    host_pinned_alloc(cfg.max_staging_pages * sizeof(uint32_t)));
+                d_cand_vpages[s] = dev_alloc<uint32_t>(cfg.max_staging_pages);
+                h_evict_used_bytes[s] = static_cast<uint32_t*>(host_pinned_alloc(sizeof(uint32_t)));
+                d_evict_used_bytes[s] = dev_alloc<uint32_t>(1);
+                h_evict_commit_ops[s] = static_cast<EvictCommitOp*>(
+                    host_pinned_alloc(cfg.max_staging_pages * sizeof(EvictCommitOp)));
+                d_evict_commit_ops[s] = dev_alloc<EvictCommitOp>(cfg.max_staging_pages);
+            }
         }
 
         if (cfg.host_pool_bytes > 0ull) {
@@ -1025,6 +1606,12 @@ struct Runtime::Impl {
         for (uint32_t f = cfg.zone1_frames; f > 0u; --f) {
             free_zone1_frames.push_back(f - 1u);
         }
+
+        uint32_t z2_4kb_pages = std::max(64u, cfg.zone2_superslabs * 64u);
+        target_hot_pages = std::max(512u, z2_4kb_pages / 4u);
+        max_hot_pages_cap = std::max(target_hot_pages, (z2_4kb_pages * 3u) / 4u);
+        max_ghost_entries = std::max(8192u, z2_4kb_pages * 2u);
+        hot_in_clock_count = 0u;
 
         uint32_t init_blocks = 256u;
 #ifdef VRAMX_USE_NVRTC
@@ -1045,7 +1632,8 @@ struct Runtime::Impl {
     // native VRAM budget is exceeded or FORCE_COMPRESSED is requested.
     void demote_native_buffers_to_virtualized() {
         sync_compute();
-        sync_copy();
+        sync_h2d();
+        sync_d2h();
 
         struct SavedChunk {
             std::vector<uint32_t> vpages;
@@ -1166,32 +1754,50 @@ struct Runtime::Impl {
         }
     }
 
-    // Gather RES_HOST_BACKED pages needed by `batch` and issue bulk H2D + commit on copy_stream
+    // Gather RES_HOST_BACKED pages needed by `batch` and issue coalesced H2D + commit on h2d_stream
     bool launch_prefetch_for_batch(
             const PreparedBatch& batch,
             uint32_t slot,
             uint32_t commit_epoch,
             int active_compute_slot) {
+        if (cfg.host_pool_bytes == 0ull || cfg.staging_bytes == 0u || cfg.max_staging_pages == 0u) {
+            return false;
+        }
         std::vector<uint32_t> host_vpages;
-        for (const auto& kv : batch.unique_pages) {
-            uint32_t vp = kv.first;
-            AccessMode mode = kv.second;
-            if (mode == ACCESS_WRITE_DISCARD || mode == ACCESS_WRITE_ZONE2_DIRECT) continue; // Full overwrite skips host prefetch
-            const HostPageState* hs = find_page_state(vp);
-            if (hs != nullptr && hs->residency == RES_HOST_BACKED) {
-                host_vpages.push_back(vp);
+        bool need_settle_evicts = false;
+        for (const ExtentSpan& ex : batch.unique_extents) {
+            if (ex.mode == ACCESS_WRITE_DISCARD || ex.mode == ACCESS_WRITE_ZONE2_DIRECT) continue;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                const HostPageState* hs = find_page_state(ex.start_vpage + i);
+                if (hs != nullptr && (hs->clock_flags & kClockFlagEvicting)) {
+                    need_settle_evicts = true;
+                    break;
+                }
+            }
+            if (need_settle_evicts) break;
+        }
+        if (need_settle_evicts) {
+            settle_all_pending_evicts();
+        }
+
+        for (const ExtentSpan& ex : batch.unique_extents) {
+            if (ex.mode == ACCESS_WRITE_DISCARD || ex.mode == ACCESS_WRITE_ZONE2_DIRECT) continue;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                uint32_t vp = ex.start_vpage + i;
+                const HostPageState* hs = find_page_state(vp);
+                if (hs != nullptr && hs->residency == RES_HOST_BACKED) {
+                    host_vpages.push_back(vp);
+                }
             }
         }
         if (host_vpages.empty()) return false;
 
-        wait_copy_event(slot);
+        wait_h2d_event(slot);
 
-        // Chunk by staging_bytes / max_staging_pages
         uint32_t cursor = 0u;
         uint32_t total_pf = static_cast<uint32_t>(host_vpages.size());
         while (cursor < total_pf) {
-            // Wait if reusing `slot` across multiple sub-chunks
-            wait_copy_event(slot);
+            wait_h2d_event(slot);
 
             uint32_t staged_bytes = 0u;
             uint32_t staged_pages = 0u;
@@ -1211,10 +1817,11 @@ struct Runtime::Impl {
                     vp, staged_bytes, hs.quantized_bursts, hs.codec
                 };
 
+                on_host_prefetch_refault(hs);
                 host_pool.free_host_slab(hs.host_slab_idx_32B, hs.quantized_bursts);
                 hs.host_slab_idx_32B = 0ull;
                 hs.residency = RES_VRAM_COMPRESSED;
-                touch_vram_lru(vp, hs);
+                touch_clockpro(vp, hs, cur_submit_batch_id, false);
                 if (host_backed_count > 0u) host_backed_count--;
 
                 staged_bytes += bytes;
@@ -1224,16 +1831,23 @@ struct Runtime::Impl {
 
             if (staged_pages == 0u) break;
 
-            uint32_t needed_slabs = std::max(2u, (needed_bursts >> VRAMX_SUPERSLAB_SHIFT) + 4u);
+            uint32_t needed_slabs = std::max(4u, (needed_bursts >> VRAMX_SUPERSLAB_SHIFT) + 8u);
             ensure_zone2_headroom(needed_slabs, active_compute_slot);
 
-            // ONE bulk H2D cudaMemcpyAsync for all compressed slabs in this chunk
-            h2d_async(d_prefetch_staging[slot], h_prefetch_staging[slot], staged_bytes, true);
+            // Wait on d2h_stream if any eviction slot just reclaimed slabs before committing
+            for (uint32_t es = 0u; es < kPipelineDepth; ++es) {
+                h2d_wait_on_d2h_event(es);
+            }
+
+            // ONE bulk H2D cudaMemcpyAsync for all compressed slabs in this chunk on h2d_stream
+            h2d_async(d_prefetch_staging[slot], h_prefetch_staging[slot], staged_bytes, STREAM_H2D);
             h2d_async(
                 d_prefetch_meta[slot],
                 h_prefetch_meta[slot],
                 staged_pages * sizeof(PrefetchMeta),
-                true);
+                STREAM_H2D);
+            stats.pcie_h2d_ops++;
+            stats.pcie_h2d_bytes += staged_bytes;
             stats.bulk_h2d_transfers++;
             stats.bulk_h2d_bytes += staged_bytes;
             stats.host_prefetches += staged_pages;
@@ -1246,39 +1860,46 @@ struct Runtime::Impl {
                 &d_prefetch_staging[slot], &d_pte_table, &commit_epoch, &d_fail_tmp
             };
             VRAMX_CHECK_DRV(cuLaunchKernel(
-                fn_commit_prefetch, blocks, 1, 1, 128, 1, 1, 0, copy_stream, args, nullptr));
-            VRAMX_CHECK_DRV(cuEventRecord(copy_done[slot], copy_stream));
+                fn_commit_prefetch, blocks, 1, 1, 128, 1, 1, 0, h2d_stream, args, nullptr));
+            VRAMX_CHECK_DRV(cuEventRecord(h2d_done[slot], h2d_stream));
 #else
-            vramx_commit_prefetched_pages_kernel<<<blocks, 128u, 0, copy_stream>>>(
+            vramx_commit_prefetched_pages_kernel<<<blocks, 128u, 0, h2d_stream>>>(
                 d_alloc, d_prefetch_meta[slot], staged_pages,
                 d_prefetch_staging[slot], d_pte_table, commit_epoch, d_fail_tmp);
-            VRAMX_CHECK_RT(cudaEventRecord(copy_done[slot], copy_stream));
+            VRAMX_CHECK_RT(cudaEventRecord(h2d_done[slot], h2d_stream));
 #endif
-            copy_pending[slot] = true;
+            h2d_pending[slot] = true;
+            inflight_h2d_slabs[slot] = needed_slabs;
             cursor += staged_pages;
         }
         return true;
     }
 
-    void checkout_batch_to_zone1(const PreparedBatch& batch, std::vector<uint32_t>& out_pinned_frames) {
-        std::vector<CheckoutOp> ops;
-        out_pinned_frames.reserve(batch.unique_pages.size());
-
-        // Count how many new Zone 1 frames this batch needs
+    uint32_t count_batch_new_zone1(const PreparedBatch& batch) const {
         uint32_t needed_new = 0u;
-        for (const auto& kv : batch.unique_pages) {
-            if (kv.second == ACCESS_READ_ONLY || kv.second == ACCESS_WRITE_ZONE2_DIRECT) continue;
-            const HostPageState* hs = find_page_state(kv.first);
-            if (hs == nullptr || hs->zone1_frame == UINT32_MAX) {
-                needed_new++;
+        for (const ExtentSpan& ex : batch.unique_extents) {
+            if (ex.mode == ACCESS_READ_ONLY || ex.mode == ACCESS_WRITE_ZONE2_DIRECT) continue;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                const HostPageState* hs = find_page_state(ex.start_vpage + i);
+                if (hs == nullptr || hs->zone1_frame == UINT32_MAX) {
+                    needed_new++;
+                }
             }
         }
+        return needed_new;
+    }
 
-        if (free_zone1_frames.size() < needed_new ||
-            (free_zone1_frames.size() - needed_new) < cfg.zone1_low_watermark) {
-            if (free_zone1_frames.size() < needed_new) {
-                flush_zone1_internal(true);
-            }
+    void checkout_batch_to_zone1(
+            const PreparedBatch& batch,
+            std::vector<uint32_t>& out_pinned_frames,
+            uint32_t slot) {
+        std::vector<CheckoutOp> scalar_ops;
+        std::vector<CheckoutExtentOp> ext_ops;
+        out_pinned_frames.reserve(256u);
+
+        uint32_t needed_new = count_batch_new_zone1(batch);
+        if (free_zone1_frames.size() < needed_new) {
+            flush_zone1_internal(true);
         }
         if (free_zone1_frames.size() < needed_new) {
             std::fprintf(stderr, "[vramx] Zone 1 exhausted: need %u, free %zu\n",
@@ -1287,119 +1908,213 @@ struct Runtime::Impl {
             return;
         }
 
-        for (const auto& kv : batch.unique_pages) {
-            uint32_t vp = kv.first;
-            AccessMode mode = kv.second;
-            HostPageState& hs = get_page_state(vp);
-            if (mode == ACCESS_WRITE_ZONE2_DIRECT) {
+        CheckoutExtentOp cur_ext{};
+        uint32_t cur_ext_max = 1u;
+        bool have_ext = false;
+
+        auto flush_cur_ext = [&]() {
+            if (!have_ext) return;
+            if (cur_ext.extent.count >= 2u) {
+                ext_ops.push_back(cur_ext);
+            } else {
+                scalar_ops.push_back(CheckoutOp{
+                    cur_ext.extent.start_vpage,
+                    cur_ext.start_zone1_frame,
+                    cur_ext.mode,
+                    cur_ext.epoch
+                });
+            }
+            have_ext = false;
+        };
+
+        for (const ExtentSpan& ex : batch.unique_extents) {
+            const BufferDesc& bd = buffers[ex.buffer_id];
+            uint32_t ex_grain = extent_pages_for_buffer(bd);
+            if (ex.mode == ACCESS_WRITE_ZONE2_DIRECT) {
+                flush_cur_ext();
                 continue;
             }
-            if (mode == ACCESS_READ_ONLY) {
-                if (hs.residency == RES_VRAM_COMPRESSED) {
-                    touch_vram_lru(vp, hs);
+            if (ex.mode == ACCESS_READ_ONLY) {
+                flush_cur_ext();
+                for (uint32_t i = 0u; i < ex.count; ++i) {
+                    uint32_t vp = ex.start_vpage + i;
+                    HostPageState* hs = nullptr;
+                    uint32_t d_idx = vp >> kPageChunkShift;
+                    if (d_idx < page_dir.size() && page_dir[d_idx]) {
+                        hs = &page_dir[d_idx]->pages[vp & kPageChunkMask];
+                    }
+                    if (hs != nullptr && hs->residency == RES_VRAM_COMPRESSED) {
+                        touch_clockpro(vp, *hs, cur_submit_batch_id, false);
+                    }
                 }
                 continue;
             }
 
-            if (hs.zone1_frame != UINT32_MAX) {
-                uint32_t f = hs.zone1_frame;
-                zone1_meta[f].pin_count++;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                uint32_t vp = ex.start_vpage + i;
+                HostPageState& hs = get_page_state(vp);
+                hs.domain = static_cast<uint8_t>(bd.domain);
+                if (hs.zone1_frame != UINT32_MAX) {
+                    flush_cur_ext();
+                    uint32_t f = hs.zone1_frame;
+                    zone1_meta[f].pin_count++;
+                    zone1_meta[f].dirty = true;
+                    zone1_meta[f].last_touch_seq = ++touch_seq;
+                    out_pinned_frames.push_back(f);
+                    continue;
+                }
+
+                uint32_t f = free_zone1_frames.back();
+                free_zone1_frames.pop_back();
+                zone1_meta[f].vpage_id = vp;
+                zone1_meta[f].pin_count = 1u;
                 zone1_meta[f].dirty = true;
                 zone1_meta[f].last_touch_seq = ++touch_seq;
                 out_pinned_frames.push_back(f);
-                continue;
-            }
 
-            uint32_t f = free_zone1_frames.back();
-            free_zone1_frames.pop_back();
-            zone1_meta[f].vpage_id = vp;
-            zone1_meta[f].pin_count = 1u;
-            zone1_meta[f].dirty = true;
-            zone1_meta[f].last_touch_seq = ++touch_seq;
-            out_pinned_frames.push_back(f);
-
-            CheckoutMode c_mode = CHECKOUT_DECOMPRESS;
-            if (mode == ACCESS_WRITE_DISCARD) {
-                c_mode = CHECKOUT_DISCARD;
-                if (hs.residency == RES_HOST_BACKED) {
-                    host_pool.free_host_slab(hs.host_slab_idx_32B, hs.quantized_bursts);
-                    hs.host_slab_idx_32B = 0ull;
-                    if (host_backed_count > 0u) host_backed_count--;
+                CheckoutMode c_mode = CHECKOUT_DECOMPRESS;
+                if (ex.mode == ACCESS_WRITE_DISCARD) {
+                    c_mode = CHECKOUT_DISCARD;
+                    if (hs.residency == RES_VRAM_COMPRESSED) {
+                        pending_compute_df_est++;
+                    }
+                    if (hs.residency == RES_HOST_BACKED) {
+                        host_pool.free_host_slab(hs.host_slab_idx_32B, hs.quantized_bursts);
+                        hs.host_slab_idx_32B = 0ull;
+                        hs.clock_flags &= ~kClockFlagInGhost;
+                        if (host_backed_count > 0u) host_backed_count--;
+                    }
+                } else if (hs.residency == RES_ZERO_ELIDED) {
+                    c_mode = CHECKOUT_ZERO;
+                } else {
+                    c_mode = CHECKOUT_DECOMPRESS;
                 }
-            } else if (hs.residency == RES_ZERO_ELIDED) {
-                c_mode = CHECKOUT_ZERO;
-            } else {
-                c_mode = CHECKOUT_DECOMPRESS;
+
+                if (hs.clock_flags & kClockFlagInClock) {
+                    hs.clock_flags &= ~kClockFlagInClock;
+                    if (hs.clock_flags & kClockFlagHot) {
+                        if (hot_in_clock_count > 0u) hot_in_clock_count--;
+                    }
+                }
+                hs.residency = RES_ZONE1_ACTIVE;
+                hs.zone1_frame = f;
+                hs.quantized_bursts = 0u;
+                stats.zone1_checkouts++;
+
+                uint32_t m_u32 = static_cast<uint32_t>(c_mode);
+                if (have_ext && ex_grain >= 2u &&
+                    cur_ext.extent.count < cur_ext_max &&
+                    vp == cur_ext.extent.start_vpage + cur_ext.extent.count &&
+                    f == cur_ext.start_zone1_frame + cur_ext.extent.count &&
+                    m_u32 == cur_ext.mode &&
+                    current_epoch == cur_ext.epoch) {
+                    cur_ext.extent.count++;
+                } else {
+                    flush_cur_ext();
+                    cur_ext = CheckoutExtentOp{PageExtent{vp, 1u}, f, m_u32, current_epoch};
+                    cur_ext_max = ex_grain;
+                    have_ext = true;
+                }
             }
-
-            hs.residency = RES_ZONE1_ACTIVE;
-            hs.zone1_frame = f;
-            hs.quantized_bursts = 0u;
-            ops.push_back(CheckoutOp{vp, f, static_cast<uint32_t>(c_mode), current_epoch});
-            stats.zone1_checkouts++;
         }
+        flush_cur_ext();
 
-        if (ops.empty()) return;
-
-        uint32_t total_ops = static_cast<uint32_t>(ops.size());
-        for (uint32_t off = 0u; off < total_ops; off += checkout_ops_cap) {
-            uint32_t chunk = std::min(checkout_ops_cap, total_ops - off);
-            h2d_async(d_checkout_ops, ops.data() + off, chunk * sizeof(CheckoutOp), false);
-
+        uint32_t total_scalar = static_cast<uint32_t>(scalar_ops.size());
+        for (uint32_t off = 0u; off < total_scalar; off += checkout_ops_cap) {
+            uint32_t chunk = std::min(checkout_ops_cap, total_scalar - off);
+            std::memcpy(h_checkout_ops[slot], scalar_ops.data() + off, chunk * sizeof(CheckoutOp));
+            h2d_async(d_checkout_ops[slot], h_checkout_ops[slot], chunk * sizeof(CheckoutOp), STREAM_COMPUTE);
             uint32_t warps_per_blk = 4u;
             uint32_t blocks = (chunk + warps_per_blk - 1u) / warps_per_blk;
 #ifdef VRAMX_USE_NVRTC
             void* args[] = {
-                &d_checkout_ops, &chunk, &d_pte_table, &d_alloc.zone2_base,
+                &d_checkout_ops[slot], &chunk, &d_pte_table, &d_alloc.zone2_base,
                 &d_zone1_base, &d_df_queues[active_df_idx], &d_fail_tmp
             };
             VRAMX_CHECK_DRV(cuLaunchKernel(
                 fn_checkout, blocks, 1, 1, 128, 1, 1, 0, compute_stream, args, nullptr));
 #else
             vramx_checkout_to_zone1_kernel<<<blocks, 128u, 0, compute_stream>>>(
-                d_checkout_ops, chunk, d_pte_table, d_alloc.zone2_base,
+                d_checkout_ops[slot], chunk, d_pte_table, d_alloc.zone2_base,
                 d_zone1_base, d_df_queues[active_df_idx], d_fail_tmp);
 #endif
+            if (off + chunk < total_scalar) {
+                sync_compute();
+            }
+        }
+
+        uint32_t total_ext = static_cast<uint32_t>(ext_ops.size());
+        for (uint32_t off = 0u; off < total_ext; off += checkout_ops_cap) {
+            uint32_t chunk = std::min(checkout_ops_cap, total_ext - off);
+            std::memcpy(h_checkout_extents[slot], ext_ops.data() + off, chunk * sizeof(CheckoutExtentOp));
+            h2d_async(d_checkout_extents[slot], h_checkout_extents[slot], chunk * sizeof(CheckoutExtentOp), STREAM_COMPUTE);
+#ifdef VRAMX_USE_NVRTC
+            void* args_e[] = {
+                &d_checkout_extents[slot], &chunk, &d_pte_table, &d_alloc.zone2_base,
+                &d_zone1_base, &d_df_queues[active_df_idx], &d_fail_tmp
+            };
+            VRAMX_CHECK_DRV(cuLaunchKernel(
+                fn_checkout_extent, chunk, 1, 1, 256, 1, 1, 0, compute_stream, args_e, nullptr));
+#else
+            vramx_checkout_extents_to_zone1_kernel<<<chunk, 256u, 0, compute_stream>>>(
+                d_checkout_extents[slot], chunk, d_pte_table, d_alloc.zone2_base,
+                d_zone1_base, d_df_queues[active_df_idx], d_fail_tmp);
+#endif
+            if (off + chunk < total_ext) {
+                sync_compute();
+            }
         }
     }
 
     // Prepare Zone 2 headroom and reclaim any stale Zone 1 / host bindings for direct Zone 2 writes.
-    void prepare_direct_zone2_for_batch(const PreparedBatch& batch) {
+    void prepare_direct_zone2_for_batch(const PreparedBatch& batch, int active_compute_slot) {
         uint32_t n_direct = 0u;
-        for (const auto& kv : batch.unique_pages) {
-            if (kv.second != ACCESS_WRITE_ZONE2_DIRECT) continue;
-            n_direct++;
-            HostPageState& hs = get_page_state(kv.first);
-            if (hs.zone1_frame != UINT32_MAX) {
-                uint32_t f = hs.zone1_frame;
-                zone1_meta[f].vpage_id = UINT32_MAX;
-                zone1_meta[f].pin_count = 0u;
-                zone1_meta[f].dirty = false;
-                free_zone1_frames.push_back(f);
-                hs.zone1_frame = UINT32_MAX;
+        bool need_settle = false;
+        for (const ExtentSpan& ex : batch.unique_extents) {
+            if (ex.mode != ACCESS_WRITE_ZONE2_DIRECT) continue;
+            n_direct += ex.count;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                HostPageState& hs = get_page_state(ex.start_vpage + i);
+                if (hs.clock_flags & kClockFlagEvicting) need_settle = true;
+                if (hs.zone1_frame != UINT32_MAX) {
+                    uint32_t f = hs.zone1_frame;
+                    zone1_meta[f].vpage_id = UINT32_MAX;
+                    zone1_meta[f].pin_count = 0u;
+                    zone1_meta[f].dirty = false;
+                    free_zone1_frames.push_back(f);
+                    hs.zone1_frame = UINT32_MAX;
+                }
+                if (hs.residency == RES_HOST_BACKED) {
+                    host_pool.free_host_slab(hs.host_slab_idx_32B, hs.quantized_bursts);
+                    hs.host_slab_idx_32B = 0ull;
+                    hs.quantized_bursts = 0u;
+                    hs.clock_flags &= ~kClockFlagInGhost;
+                    if (host_backed_count > 0u) host_backed_count--;
+                    hs.residency = RES_ZERO_ELIDED;
+                }
             }
-            if (hs.residency == RES_HOST_BACKED) {
-                host_pool.free_host_slab(hs.host_slab_idx_32B, hs.quantized_bursts);
-                hs.host_slab_idx_32B = 0ull;
-                hs.quantized_bursts = 0u;
-                if (host_backed_count > 0u) host_backed_count--;
-                hs.residency = RES_ZERO_ELIDED;
-            }
+        }
+        if (need_settle) {
+            settle_all_pending_evicts();
         }
         if (n_direct > 0u) {
             uint32_t worst_slabs = std::max(16u, (n_direct + 63u) / 64u + 16u);
-            ensure_zone2_headroom(worst_slabs, -1);
+            ensure_zone2_headroom(worst_slabs, active_compute_slot);
         }
     }
 
-    // Record direct Zone 2 compressed writes in host LRU tracking after kernel completion.
-    void commit_direct_zone2_for_batch(const PreparedBatch& batch) {
-        for (const auto& kv : batch.unique_pages) {
-            if (kv.second != ACCESS_WRITE_ZONE2_DIRECT) continue;
-            HostPageState& hs = get_page_state(kv.first);
-            hs.residency = RES_VRAM_COMPRESSED;
-            hs.zone1_frame = UINT32_MAX;
-            touch_vram_lru(kv.first, hs);
+    // Record direct Zone 2 compressed writes in Clock-Pro tracking after kernel completion.
+    void commit_direct_zone2_for_batch(const PreparedBatch& batch, uint32_t batch_id) {
+        for (const ExtentSpan& ex : batch.unique_extents) {
+            if (ex.mode != ACCESS_WRITE_ZONE2_DIRECT) continue;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                uint32_t vp = ex.start_vpage + i;
+                HostPageState& hs = get_page_state(vp);
+                hs.residency = RES_VRAM_COMPRESSED;
+                hs.zone1_frame = UINT32_MAX;
+                if (hs.quantized_bursts == 0u) hs.quantized_bursts = 48u;
+                touch_clockpro(vp, hs, batch_id, true);
+            }
         }
     }
 };
@@ -1413,11 +2128,15 @@ void Runtime::init(const RuntimeConfig& cfg) {
     impl_->stats = RuntimeStats{};
     impl_->next_free_vpage = 0u;
     impl_->touch_seq = 1u;
+    impl_->cur_submit_batch_id = 1u;
     impl_->current_epoch = 1u;
     impl_->host_backed_count = 0u;
+    impl_->hot_in_clock_count = 0u;
+    impl_->next_evict_slot = 0u;
     impl_->total_native_bytes = 0ull;
     impl_->native_budget_bytes = 0ull;
     impl_->virtual_pools_initialized = false;
+    impl_->pending_compute_df_est = 0ull;
     if (impl_->cfg.zone1_low_watermark == 0u) {
         impl_->cfg.zone1_low_watermark = (impl_->cfg.zone1_frames > 0u)
             ? std::max(1u, impl_->cfg.zone1_frames / 4u)
@@ -1432,14 +2151,21 @@ void Runtime::init(const RuntimeConfig& cfg) {
            RTLD_NOW | RTLD_GLOBAL);
     VRAMX_CHECK_DRV(cuInit(0));
     VRAMX_CHECK_DRV(cuDeviceGet(&impl_->dev, 0));
+    int async_eng = 1;
+    if (cuDeviceGetAttribute(&async_eng, CU_DEVICE_ATTRIBUTE_ASYNC_ENGINE_COUNT, impl_->dev) == CUDA_SUCCESS) {
+        impl_->stats.async_engine_count = static_cast<uint32_t>(std::max(0, async_eng));
+    }
     VRAMX_CHECK_DRV(cuCtxCreate(&impl_->ctx, nullptr, 0, impl_->dev));
     VRAMX_CHECK_DRV(cuStreamCreate(&impl_->compute_stream, CU_STREAM_NON_BLOCKING));
-    VRAMX_CHECK_DRV(cuStreamCreate(&impl_->copy_stream, CU_STREAM_NON_BLOCKING));
-    for (int i = 0; i < 2; ++i) {
-        VRAMX_CHECK_DRV(cuEventCreate(&impl_->copy_done[i], CU_EVENT_DISABLE_TIMING));
-        VRAMX_CHECK_DRV(cuEventCreate(&impl_->compute_done[i], CU_EVENT_DISABLE_TIMING));
-        impl_->copy_pending[i] = false;
-        impl_->compute_pending[i] = false;
+    VRAMX_CHECK_DRV(cuStreamCreate(&impl_->h2d_stream, CU_STREAM_NON_BLOCKING));
+    VRAMX_CHECK_DRV(cuStreamCreate(&impl_->d2h_stream, CU_STREAM_NON_BLOCKING));
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        VRAMX_CHECK_DRV(cuEventCreate(&impl_->h2d_done[s], CU_EVENT_DISABLE_TIMING));
+        VRAMX_CHECK_DRV(cuEventCreate(&impl_->d2h_done[s], CU_EVENT_DISABLE_TIMING));
+        VRAMX_CHECK_DRV(cuEventCreate(&impl_->compute_done[s], CU_EVENT_DISABLE_TIMING));
+        impl_->h2d_pending[s] = false;
+        impl_->d2h_pending[s] = false;
+        impl_->compute_pending[s] = false;
     }
 
     // Compile runtime_kernels.cuh to sm_86 CUBIN with -lineinfo
@@ -1486,20 +2212,29 @@ void Runtime::init(const RuntimeConfig& cfg) {
     VRAMX_CHECK_DRV(cuModuleLoadData(&impl_->rt_mod, cubin.data()));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_init, impl_->rt_mod, "vramx_init_runtime_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_checkout, impl_->rt_mod, "vramx_checkout_to_zone1_kernel"));
+    VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_checkout_extent, impl_->rt_mod, "vramx_checkout_extents_to_zone1_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_flush, impl_->rt_mod, "vramx_flush_zone1_to_zone2_kernel"));
+    VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_flush_extent, impl_->rt_mod, "vramx_flush_extents_to_zone2_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_commit_prefetch, impl_->rt_mod, "vramx_commit_prefetched_pages_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_evict_pack, impl_->rt_mod, "vramx_evict_measure_and_pack_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_commit_evict, impl_->rt_mod, "vramx_commit_evicted_ptes_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_reclaim, impl_->rt_mod, "vramx_reclaim_epoch_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_count_unbound, impl_->rt_mod, "vramx_count_unbound_kernel"));
 #else
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+        impl_->stats.async_engine_count = static_cast<uint32_t>(std::max(0, prop.asyncEngineCount));
+    }
     VRAMX_CHECK_RT(cudaStreamCreateWithFlags(&impl_->compute_stream, cudaStreamNonBlocking));
-    VRAMX_CHECK_RT(cudaStreamCreateWithFlags(&impl_->copy_stream, cudaStreamNonBlocking));
-    for (int i = 0; i < 2; ++i) {
-        VRAMX_CHECK_RT(cudaEventCreateWithFlags(&impl_->copy_done[i], cudaEventDisableTiming));
-        VRAMX_CHECK_RT(cudaEventCreateWithFlags(&impl_->compute_done[i], cudaEventDisableTiming));
-        impl_->copy_pending[i] = false;
-        impl_->compute_pending[i] = false;
+    VRAMX_CHECK_RT(cudaStreamCreateWithFlags(&impl_->h2d_stream, cudaStreamNonBlocking));
+    VRAMX_CHECK_RT(cudaStreamCreateWithFlags(&impl_->d2h_stream, cudaStreamNonBlocking));
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        VRAMX_CHECK_RT(cudaEventCreateWithFlags(&impl_->h2d_done[s], cudaEventDisableTiming));
+        VRAMX_CHECK_RT(cudaEventCreateWithFlags(&impl_->d2h_done[s], cudaEventDisableTiming));
+        VRAMX_CHECK_RT(cudaEventCreateWithFlags(&impl_->compute_done[s], cudaEventDisableTiming));
+        impl_->h2d_pending[s] = false;
+        impl_->d2h_pending[s] = false;
+        impl_->compute_pending[s] = false;
     }
 #endif
 
@@ -1542,52 +2277,72 @@ void Runtime::shutdown() {
     for (int i = 0; i < 2; ++i) {
         impl_->dev_free(impl_->d_df_entries[i]); impl_->d_df_entries[i] = nullptr;
         impl_->dev_free(impl_->d_df_queues[i]); impl_->d_df_queues[i] = nullptr;
-        impl_->dev_free(impl_->d_evict_df_entries[i]); impl_->d_evict_df_entries[i] = nullptr;
-        impl_->dev_free(impl_->d_evict_df_queues[i]); impl_->d_evict_df_queues[i] = nullptr;
-        impl_->host_pinned_free(impl_->h_prefetch_staging[i]); impl_->h_prefetch_staging[i] = nullptr;
-        impl_->dev_free(impl_->d_prefetch_staging[i]); impl_->d_prefetch_staging[i] = nullptr;
-        impl_->host_pinned_free(impl_->h_prefetch_meta[i]); impl_->h_prefetch_meta[i] = nullptr;
-        impl_->dev_free(impl_->d_prefetch_meta[i]); impl_->d_prefetch_meta[i] = nullptr;
     }
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        impl_->dev_free(impl_->d_evict_df_entries[s]); impl_->d_evict_df_entries[s] = nullptr;
+        impl_->dev_free(impl_->d_evict_df_queues[s]); impl_->d_evict_df_queues[s] = nullptr;
+        impl_->dev_free(impl_->d_evict_reclaimed_tmp[s]); impl_->d_evict_reclaimed_tmp[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_prefetch_staging[s]); impl_->h_prefetch_staging[s] = nullptr;
+        impl_->dev_free(impl_->d_prefetch_staging[s]); impl_->d_prefetch_staging[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_prefetch_meta[s]); impl_->h_prefetch_meta[s] = nullptr;
+        impl_->dev_free(impl_->d_prefetch_meta[s]); impl_->d_prefetch_meta[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_evict_staging[s]); impl_->h_evict_staging[s] = nullptr;
+        impl_->dev_free(impl_->d_evict_staging[s]); impl_->d_evict_staging[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_evict_meta[s]); impl_->h_evict_meta[s] = nullptr;
+        impl_->dev_free(impl_->d_evict_meta[s]); impl_->d_evict_meta[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_cand_vpages[s]); impl_->h_cand_vpages[s] = nullptr;
+        impl_->dev_free(impl_->d_cand_vpages[s]); impl_->d_cand_vpages[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_evict_used_bytes[s]); impl_->h_evict_used_bytes[s] = nullptr;
+        impl_->dev_free(impl_->d_evict_used_bytes[s]); impl_->d_evict_used_bytes[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_evict_commit_ops[s]); impl_->h_evict_commit_ops[s] = nullptr;
+        impl_->dev_free(impl_->d_evict_commit_ops[s]); impl_->d_evict_commit_ops[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_checkout_ops[s]); impl_->h_checkout_ops[s] = nullptr;
+        impl_->dev_free(impl_->d_checkout_ops[s]); impl_->d_checkout_ops[s] = nullptr;
+        impl_->host_pinned_free(impl_->h_checkout_extents[s]); impl_->h_checkout_extents[s] = nullptr;
+        impl_->dev_free(impl_->d_checkout_extents[s]); impl_->d_checkout_extents[s] = nullptr;
+        impl_->pending_evicts[s] = PendingEvictBatch{};
+    }
+    impl_->dev_free(impl_->d_evict_spill_entries); impl_->d_evict_spill_entries = nullptr;
+    impl_->dev_free(impl_->d_evict_spill_queue); impl_->d_evict_spill_queue = nullptr;
     impl_->dev_free(impl_->d_reclaimed_tmp); impl_->d_reclaimed_tmp = nullptr;
-    impl_->dev_free(impl_->d_evict_reclaimed_tmp); impl_->d_evict_reclaimed_tmp = nullptr;
     impl_->dev_free(impl_->d_unbound_tmp); impl_->d_unbound_tmp = nullptr;
     impl_->dev_free(impl_->d_fail_tmp); impl_->d_fail_tmp = nullptr;
-    impl_->dev_free(impl_->d_checkout_ops); impl_->d_checkout_ops = nullptr;
+    impl_->host_pinned_free(impl_->h_flush_ops); impl_->h_flush_ops = nullptr;
     impl_->dev_free(impl_->d_flush_ops); impl_->d_flush_ops = nullptr;
+    impl_->host_pinned_free(impl_->h_flush_extents); impl_->h_flush_extents = nullptr;
+    impl_->dev_free(impl_->d_flush_extents); impl_->d_flush_extents = nullptr;
+    impl_->host_pinned_free(impl_->h_flush_results); impl_->h_flush_results = nullptr;
     impl_->dev_free(impl_->d_flush_results); impl_->d_flush_results = nullptr;
-    impl_->host_pinned_free(impl_->h_evict_staging); impl_->h_evict_staging = nullptr;
-    impl_->dev_free(impl_->d_evict_staging); impl_->d_evict_staging = nullptr;
-    impl_->host_pinned_free(impl_->h_evict_meta); impl_->h_evict_meta = nullptr;
-    impl_->dev_free(impl_->d_evict_meta); impl_->d_evict_meta = nullptr;
-    impl_->dev_free(impl_->d_cand_vpages); impl_->d_cand_vpages = nullptr;
-    impl_->dev_free(impl_->d_evict_used_bytes); impl_->d_evict_used_bytes = nullptr;
-    impl_->dev_free(impl_->d_evict_commit_ops); impl_->d_evict_commit_ops = nullptr;
     impl_->host_pinned_free(impl_->h_host_pool_raw); impl_->h_host_pool_raw = nullptr;
 
     impl_->page_dir.clear();
     impl_->zone1_meta.clear();
     impl_->free_zone1_frames.clear();
-    impl_->vram_lru.clear();
+    impl_->clock_ring.clear();
+    impl_->ghost_ring.clear();
     impl_->buffers.clear();
     impl_->virtual_pools_initialized = false;
 
 #ifdef VRAMX_USE_NVRTC
-    for (int i = 0; i < 2; ++i) {
-        if (impl_->copy_done[i]) { cuEventDestroy(impl_->copy_done[i]); impl_->copy_done[i] = nullptr; }
-        if (impl_->compute_done[i]) { cuEventDestroy(impl_->compute_done[i]); impl_->compute_done[i] = nullptr; }
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        if (impl_->h2d_done[s]) { cuEventDestroy(impl_->h2d_done[s]); impl_->h2d_done[s] = nullptr; }
+        if (impl_->d2h_done[s]) { cuEventDestroy(impl_->d2h_done[s]); impl_->d2h_done[s] = nullptr; }
+        if (impl_->compute_done[s]) { cuEventDestroy(impl_->compute_done[s]); impl_->compute_done[s] = nullptr; }
     }
     if (impl_->compute_stream) { cuStreamDestroy(impl_->compute_stream); impl_->compute_stream = nullptr; }
-    if (impl_->copy_stream) { cuStreamDestroy(impl_->copy_stream); impl_->copy_stream = nullptr; }
+    if (impl_->h2d_stream) { cuStreamDestroy(impl_->h2d_stream); impl_->h2d_stream = nullptr; }
+    if (impl_->d2h_stream) { cuStreamDestroy(impl_->d2h_stream); impl_->d2h_stream = nullptr; }
     if (impl_->rt_mod) { cuModuleUnload(impl_->rt_mod); impl_->rt_mod = nullptr; }
     if (impl_->ctx) { cuCtxDestroy(impl_->ctx); impl_->ctx = nullptr; }
 #else
-    for (int i = 0; i < 2; ++i) {
-        if (impl_->copy_done[i]) { cudaEventDestroy(impl_->copy_done[i]); impl_->copy_done[i] = nullptr; }
-        if (impl_->compute_done[i]) { cudaEventDestroy(impl_->compute_done[i]); impl_->compute_done[i] = nullptr; }
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        if (impl_->h2d_done[s]) { cudaEventDestroy(impl_->h2d_done[s]); impl_->h2d_done[s] = nullptr; }
+        if (impl_->d2h_done[s]) { cudaEventDestroy(impl_->d2h_done[s]); impl_->d2h_done[s] = nullptr; }
+        if (impl_->compute_done[s]) { cudaEventDestroy(impl_->compute_done[s]); impl_->compute_done[s] = nullptr; }
     }
     if (impl_->compute_stream) { cudaStreamDestroy(impl_->compute_stream); impl_->compute_stream = nullptr; }
-    if (impl_->copy_stream) { cudaStreamDestroy(impl_->copy_stream); impl_->copy_stream = nullptr; }
+    if (impl_->h2d_stream) { cudaStreamDestroy(impl_->h2d_stream); impl_->h2d_stream = nullptr; }
+    if (impl_->d2h_stream) { cudaStreamDestroy(impl_->d2h_stream); impl_->d2h_stream = nullptr; }
 #endif
     impl_->initialized = false;
 }
@@ -1596,6 +2351,7 @@ uint32_t Runtime::alloc_virtual_range(
         uint32_t num_pages,
         BdiDomain domain,
         CompressionHint hint,
+        ExtentHint extent_hint,
         uint32_t& out_base_vpage,
         void** out_native_ptr) {
     assert(impl_->initialized);
@@ -1634,15 +2390,9 @@ uint32_t Runtime::alloc_virtual_range(
 
     bool non_auto = (hint != CompressionHint::AUTO);
     impl_->buffers.push_back(BufferDesc{
-        out_base_vpage, num_pages, domain, hint, nat_ptr,
-        (nat_ptr != nullptr) ? req_bytes : 0ull, 0u, 0u, false, non_auto, non_auto
+        out_base_vpage, num_pages, domain, hint, extent_hint, nat_ptr,
+        (nat_ptr != nullptr) ? req_bytes : 0ull, 0u, 0u, false, non_auto, non_auto, 0ull, 0ull
     });
-    if (impl_->virtual_pools_initialized) {
-        for (uint32_t i = 0u; i < num_pages; ++i) {
-            HostPageState& hs = impl_->get_page_state(out_base_vpage + i);
-            hs.domain = static_cast<uint8_t>(domain);
-        }
-    }
     if (out_native_ptr != nullptr) *out_native_ptr = nat_ptr;
     return id;
 }
@@ -1686,32 +2436,102 @@ void Runtime::submit(const std::vector<TileTask>& tasks) {
         impl_->demote_native_buffers_to_virtualized();
     }
 
-    // Partition tasks into batches bounded by available Zone 1 frames and Zone 2 headroom
+    auto combine_access_mode = [](AccessMode old_m, AccessMode new_m) -> AccessMode {
+        if (old_m == ACCESS_READ_ONLY) return new_m;
+        if (new_m == ACCESS_READ_ONLY) return old_m;
+        if ((old_m == ACCESS_WRITE_DISCARD && new_m == ACCESS_READ_WRITE) ||
+            (old_m == ACCESS_READ_WRITE && new_m == ACCESS_WRITE_DISCARD)) {
+            return ACCESS_READ_WRITE;
+        }
+        if (new_m == ACCESS_WRITE_ZONE2_DIRECT) return ACCESS_WRITE_ZONE2_DIRECT;
+        return old_m;
+    };
+
+    auto merge_mode_extent = [&](std::vector<ExtentSpan>& exts,
+                                 uint32_t s, uint32_t e,
+                                 AccessMode mode, uint32_t buf_id) {
+        if (s >= e) return;
+        if (exts.empty()) {
+            exts.push_back(ExtentSpan{s, e - s, mode, buf_id});
+            return;
+        }
+        uint32_t back_end = exts.back().start_vpage + exts.back().count;
+        if (s >= back_end) {
+            if (s == back_end && exts.back().mode == mode && exts.back().buffer_id == buf_id) {
+                exts.back().count += (e - s);
+            } else {
+                exts.push_back(ExtentSpan{s, e - s, mode, buf_id});
+            }
+            return;
+        }
+        auto it = std::lower_bound(
+            exts.begin(), exts.end(), s,
+            [](const ExtentSpan& a, uint32_t val) {
+                return (a.start_vpage + a.count) < val;
+            });
+        std::vector<ExtentSpan> rep;
+        uint32_t cur = s;
+        auto push_piece = [&](uint32_t ps, uint32_t pc, AccessMode pm, uint32_t pbuf) {
+            if (pc == 0u) return;
+            if (!rep.empty() &&
+                rep.back().start_vpage + rep.back().count == ps &&
+                rep.back().mode == pm && rep.back().buffer_id == pbuf) {
+                rep.back().count += pc;
+            } else {
+                rep.push_back(ExtentSpan{ps, pc, pm, pbuf});
+            }
+        };
+
+        auto erase_begin = it;
+        while (it != exts.end() && it->start_vpage <= e) {
+            uint32_t is = it->start_vpage;
+            uint32_t ie = it->start_vpage + it->count;
+            if (is < cur) {
+                push_piece(is, cur - is, it->mode, it->buffer_id);
+            }
+            if (cur < std::min(is, e)) {
+                push_piece(cur, std::min(is, e) - cur, mode, buf_id);
+                cur = std::min(is, e);
+            }
+            uint32_t os = std::max(is, cur);
+            uint32_t oe = std::min(ie, e);
+            if (oe > os) {
+                AccessMode cm = combine_access_mode(it->mode, mode);
+                push_piece(os, oe - os, cm, buf_id);
+                cur = oe;
+            }
+            if (ie > oe && oe >= s) {
+                push_piece(oe, ie - oe, it->mode, it->buffer_id);
+            }
+            ++it;
+        }
+        if (cur < e) {
+            push_piece(cur, e - cur, mode, buf_id);
+        }
+        size_t pos = static_cast<size_t>(erase_begin - exts.begin());
+        exts.erase(erase_begin, it);
+        exts.insert(exts.begin() + static_cast<ptrdiff_t>(pos), rep.begin(), rep.end());
+    };
+
     const uint32_t z2_worst_pages = std::max(
         1u, (impl_->cfg.zone2_superslabs * VRAMX_SUPERSLAB_BYTES) / VRAMX_PAGE_BYTES);
-    const uint32_t max_batch_total_pages = std::max(1u, z2_worst_pages / 2u);
-    const uint32_t max_batch_write_pages = std::max(1u, impl_->cfg.zone1_frames);
+    const uint32_t max_batch_total_pages = std::max(1u, z2_worst_pages / (kPipelineDepth + 1u));
+    const uint32_t max_batch_write_pages = std::max(1u, impl_->cfg.zone1_frames / 2u);
     const uint32_t max_batch_direct_pages = std::max(1u, std::min(z2_worst_pages / 8u, 32768u));
 
     std::vector<PreparedBatch> batches;
     PreparedBatch cur_batch;
-    std::unordered_set<uint32_t> batch_all_pages;
-    std::unordered_set<uint32_t> batch_write_pages;
-    std::unordered_set<uint32_t> batch_direct_pages;
-    std::unordered_map<uint32_t, AccessMode> batch_mode_map;
+    IntervalSet batch_all;
+    IntervalSet batch_write;
+    IntervalSet batch_direct;
 
     auto flush_cur_batch = [&]() {
         if (cur_batch.tasks.empty()) return;
-        cur_batch.unique_pages.reserve(batch_mode_map.size());
-        for (const auto& kv : batch_mode_map) {
-            cur_batch.unique_pages.push_back(kv);
-        }
         batches.push_back(std::move(cur_batch));
         cur_batch = PreparedBatch{};
-        batch_all_pages.clear();
-        batch_write_pages.clear();
-        batch_direct_pages.clear();
-        batch_mode_map.clear();
+        batch_all.clear();
+        batch_write.clear();
+        batch_direct.clear();
     };
 
     auto for_each_span = [&](const TileTask& t, auto&& fn) {
@@ -1731,82 +2551,134 @@ void Runtime::submit(const std::vector<TileTask>& tasks) {
         uint32_t new_direct = 0u;
         for_each_span(t, [&](uint32_t buf_id, uint32_t vp_off, uint32_t pg_cnt, AccessMode mode) {
             assert(buf_id < impl_->buffers.size());
-            const BufferDesc& bd = impl_->buffers[buf_id];
+            BufferDesc& bd = impl_->buffers[buf_id];
             assert(vp_off + pg_cnt <= bd.num_pages);
-            uint32_t span_base = bd.base_vpage + vp_off;
-            for (uint32_t i = 0u; i < pg_cnt; ++i) {
-                uint32_t vp = span_base + i;
-                HostPageState& hs = impl_->get_page_state(vp);
-                hs.domain = static_cast<uint8_t>(bd.domain);
-                if (batch_all_pages.find(vp) == batch_all_pages.end()) new_total++;
-                if (mode == ACCESS_WRITE_ZONE2_DIRECT) {
-                    if (batch_direct_pages.find(vp) == batch_direct_pages.end()) new_direct++;
-                } else if (mode != ACCESS_READ_ONLY &&
-                           batch_write_pages.find(vp) == batch_write_pages.end()) {
-                    new_writes++;
-                }
+            bd.total_spans_submitted++;
+            if (pg_cnt < 16u) bd.small_spans_submitted++;
+
+            uint32_t s = bd.base_vpage + vp_off;
+            uint32_t e = s + pg_cnt;
+            new_total += batch_all.count_new(s, e);
+            if (mode == ACCESS_WRITE_ZONE2_DIRECT) {
+                new_direct += batch_direct.count_new(s, e);
+            } else if (mode != ACCESS_READ_ONLY) {
+                new_writes += batch_write.count_new(s, e);
             }
         });
 
         if (!cur_batch.tasks.empty() &&
-            (batch_all_pages.size() + new_total > max_batch_total_pages ||
-             batch_write_pages.size() + new_writes > max_batch_write_pages ||
-             batch_direct_pages.size() + new_direct > max_batch_direct_pages)) {
+            (batch_all.total_count + new_total > max_batch_total_pages ||
+             batch_write.total_count + new_writes > max_batch_write_pages ||
+             batch_direct.total_count + new_direct > max_batch_direct_pages)) {
             flush_cur_batch();
         }
 
         cur_batch.tasks.push_back(&t);
         for_each_span(t, [&](uint32_t buf_id, uint32_t vp_off, uint32_t pg_cnt, AccessMode mode) {
             const BufferDesc& bd = impl_->buffers[buf_id];
-            uint32_t span_base = bd.base_vpage + vp_off;
-            for (uint32_t i = 0u; i < pg_cnt; ++i) {
-                uint32_t vp = span_base + i;
-                batch_all_pages.insert(vp);
-                if (mode == ACCESS_WRITE_ZONE2_DIRECT) {
-                    batch_direct_pages.insert(vp);
-                } else if (mode != ACCESS_READ_ONLY) {
-                    batch_write_pages.insert(vp);
-                }
-                auto it = batch_mode_map.find(vp);
-                if (it == batch_mode_map.end()) {
-                    batch_mode_map.emplace(vp, mode);
-                } else {
-                    if (it->second == ACCESS_READ_ONLY) {
-                        it->second = mode;
-                    } else if (it->second == ACCESS_WRITE_DISCARD && mode == ACCESS_READ_WRITE) {
-                        it->second = ACCESS_READ_WRITE;
-                    }
-                }
+            uint32_t s = bd.base_vpage + vp_off;
+            uint32_t e = s + pg_cnt;
+            batch_all.add(s, e);
+            if (mode == ACCESS_WRITE_ZONE2_DIRECT) {
+                batch_direct.add(s, e);
+            } else if (mode != ACCESS_READ_ONLY) {
+                batch_write.add(s, e);
             }
+            merge_mode_extent(cur_batch.unique_extents, s, e, mode, buf_id);
         });
     }
     flush_cur_batch();
 
     auto pin_batch_window = [&](const PreparedBatch& b_ref, int delta) {
-        for (const auto& kv : b_ref.unique_pages) {
-            HostPageState& hs = impl_->get_page_state(kv.first);
-            if (delta > 0) {
-                hs.pinned_window += static_cast<uint32_t>(delta);
-            } else if (hs.pinned_window >= static_cast<uint32_t>(-delta)) {
-                hs.pinned_window -= static_cast<uint32_t>(-delta);
+        for (const ExtentSpan& ex : b_ref.unique_extents) {
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                HostPageState& hs = impl_->get_page_state(ex.start_vpage + i);
+                if (delta > 0) {
+                    hs.pinned_window += static_cast<uint32_t>(delta);
+                } else if (hs.pinned_window >= static_cast<uint32_t>(-delta)) {
+                    hs.pinned_window -= static_cast<uint32_t>(-delta);
+                }
             }
         }
     };
 
-    // Prime Batch 0 host prefetch on copy_stream
-    pin_batch_window(batches[0], +1);
-    bool cur_prefetched = impl_->launch_prefetch_for_batch(
-        batches[0], 0u, impl_->current_epoch, -1);
+    struct BatchExecSlot {
+        bool active = false;
+        size_t batch_idx = 0u;
+        uint32_t epoch = 0u;
+        uint32_t batch_id = 0u;
+        bool prefetched = false;
+        std::vector<uint32_t> pinned_z1;
+    };
+    BatchExecSlot exec_slots[kPipelineDepth]{};
 
-    for (size_t b = 0; b < batches.size(); ++b) {
-        uint32_t cur_slot = static_cast<uint32_t>(b & 1u);
-        if (cur_prefetched) {
-            impl_->compute_wait_on_copy_event(cur_slot);
+    auto settle_compute_slot = [&](uint32_t s) {
+        if (!exec_slots[s].active) return;
+        impl_->wait_compute_event(s);
+        impl_->stats.batches_executed++;
+        for (uint32_t f : exec_slots[s].pinned_z1) {
+            if (impl_->zone1_meta[f].pin_count > 0u) {
+                impl_->zone1_meta[f].pin_count--;
+            }
+        }
+        exec_slots[s].pinned_z1.clear();
+        pin_batch_window(batches[exec_slots[s].batch_idx], -1);
+        impl_->commit_direct_zone2_for_batch(batches[exec_slots[s].batch_idx], exec_slots[s].batch_id);
+        exec_slots[s].active = false;
+    };
+
+    const size_t N = batches.size();
+    const size_t prime_cnt = std::min<size_t>(2u, N);
+    for (size_t k = 0; k < prime_cnt; ++k) {
+        uint32_t sk = static_cast<uint32_t>(k % kPipelineDepth);
+        pin_batch_window(batches[k], +1);
+        exec_slots[sk].prefetched = impl_->launch_prefetch_for_batch(
+            batches[k], sk, impl_->current_epoch + static_cast<uint32_t>(k), -1);
+    }
+
+    const size_t soft_z2_pages = static_cast<size_t>(impl_->cfg.zone2_superslabs) * 96u;
+    for (size_t b = 0; b < N; ++b) {
+        uint32_t cur = static_cast<uint32_t>(b % kPipelineDepth);
+        if (exec_slots[cur].prefetched) {
+            impl_->compute_wait_on_h2d_event(cur);
+            exec_slots[cur].prefetched = false;
         }
 
-        std::vector<uint32_t> pinned_z1_frames;
-        impl_->prepare_direct_zone2_for_batch(batches[b]);
-        impl_->checkout_batch_to_zone1(batches[b], pinned_z1_frames);
+        // Ensure Zone 1 frames before checking out Batch b
+        uint32_t needed_z1 = impl_->count_batch_new_zone1(batches[b]);
+        if (impl_->free_zone1_frames.size() < needed_z1 && b >= 1u) {
+            uint32_t prev_s = static_cast<uint32_t>((b - 1u) % kPipelineDepth);
+            settle_compute_slot(prev_s);
+            impl_->reclaim_deferred_epoch(impl_->current_epoch);
+        }
+
+        // Settle active slots first if any Zone 2 direct write touches a pinned Zone 1 frame
+        for (const ExtentSpan& ex : batches[b].unique_extents) {
+            if (ex.mode != ACCESS_WRITE_ZONE2_DIRECT) continue;
+            bool need_unpin = false;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                const HostPageState* hs = impl_->find_page_state(ex.start_vpage + i);
+                if (hs != nullptr && hs->zone1_frame != UINT32_MAX &&
+                    impl_->zone1_meta[hs->zone1_frame].pin_count > 0u) {
+                    need_unpin = true;
+                    break;
+                }
+            }
+            if (need_unpin) {
+                for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+                    settle_compute_slot(s);
+                }
+                break;
+            }
+        }
+
+        uint32_t batch_epoch = impl_->current_epoch++;
+        uint32_t batch_id = impl_->cur_submit_batch_id++;
+        int last_active_slot = (b >= 1u && exec_slots[(b - 1u) % kPipelineDepth].active)
+            ? static_cast<int>((b - 1u) % kPipelineDepth)
+            : -1;
+        impl_->prepare_direct_zone2_for_batch(batches[b], last_active_slot);
+        impl_->checkout_batch_to_zone1(batches[b], exec_slots[cur].pinned_z1, cur);
 
         // Launch Batch b kernels on compute_stream
         for (const TileTask* tp : batches[b].tasks) {
@@ -1816,47 +2688,55 @@ void Runtime::submit(const std::vector<TileTask>& tasks) {
         }
 
 #ifdef VRAMX_USE_NVRTC
-        VRAMX_CHECK_DRV(cuEventRecord(impl_->compute_done[cur_slot], impl_->compute_stream));
+        VRAMX_CHECK_DRV(cuEventRecord(impl_->compute_done[cur], impl_->compute_stream));
 #else
-        VRAMX_CHECK_RT(cudaEventRecord(impl_->compute_done[cur_slot], impl_->compute_stream));
+        VRAMX_CHECK_RT(cudaEventRecord(impl_->compute_done[cur], impl_->compute_stream));
 #endif
-        impl_->compute_pending[cur_slot] = true;
+        impl_->compute_pending[cur] = true;
+        exec_slots[cur].active = true;
+        exec_slots[cur].batch_idx = b;
+        exec_slots[cur].epoch = batch_epoch;
+        exec_slots[cur].batch_id = batch_id;
 
-        // Double-buffered overlap: prepare and prefetch Batch b+1 on copy_stream
-        // while Batch b executes on compute_stream (never calling full sync_compute()).
-        bool next_prefetched = false;
-        if (b + 1 < batches.size()) {
-            uint32_t next_slot = static_cast<uint32_t>((b + 1) & 1u);
-            pin_batch_window(batches[b + 1], +1);
-            next_prefetched = impl_->launch_prefetch_for_batch(
-                batches[b + 1], next_slot, impl_->current_epoch + 1u, static_cast<int>(cur_slot));
+        // While Batch b executes on compute_stream: settle Batch b-1, queue prefetch(b+2) on
+        // h2d_stream, and kick non-blocking cold eviction on d2h_stream when Zone 2 fills.
+        if (b >= 1u) {
+            uint32_t prev_s = static_cast<uint32_t>((b - 1u) % kPipelineDepth);
+            settle_compute_slot(prev_s);
         }
 
-        // Synchronize ONLY Batch b's completion event (leaving Batch b+1 prefetch asynchronous)
-        impl_->wait_compute_event(cur_slot);
-        impl_->stats.batches_executed++;
+        if (b + 2u < N) {
+            uint32_t next2_s = static_cast<uint32_t>((b + 2u) % kPipelineDepth);
+            settle_compute_slot(next2_s);
+            pin_batch_window(batches[b + 2u], +1);
+            exec_slots[next2_s].prefetched = impl_->launch_prefetch_for_batch(
+                batches[b + 2u], next2_s, impl_->current_epoch + 1u, static_cast<int>(cur));
+        }
 
-        // Release Zone 1 pins and active window pins for Batch b
-        for (uint32_t f : pinned_z1_frames) {
-            if (impl_->zone1_meta[f].pin_count > 0u) {
-                impl_->zone1_meta[f].pin_count--;
+        if (impl_->clock_ring.size() > soft_z2_pages) {
+            uint32_t e_slot = impl_->next_evict_slot;
+            if (!impl_->pending_evicts[e_slot].active) {
+                impl_->next_evict_slot = (e_slot + 1u) % kPipelineDepth;
+                impl_->launch_evict_slot_async(
+                    impl_->cfg.max_staging_pages, e_slot, static_cast<int>(cur));
             }
         }
-        pin_batch_window(batches[b], -1);
 
-        // Reclaim Batch b's freed Zone 2 slabs at batch boundary without blocking copy_stream
-        uint32_t completed_epoch = impl_->current_epoch;
-        impl_->current_epoch++;
-        impl_->reclaim_deferred_epoch(completed_epoch, static_cast<int>(cur_slot));
-        impl_->commit_direct_zone2_for_batch(batches[b]);
-
-        // Flush unpinned Zone 1 frames when watermark is reached
-        if (impl_->free_zone1_frames.size() < impl_->cfg.zone1_low_watermark) {
-            impl_->flush_zone1_internal(true);
+        // Reclaim deferred frees only when approaching queue capacity or Zone 1 needs flushing
+        if (impl_->pending_compute_df_est >= impl_->cfg.deferred_queue_capacity / 2u ||
+            impl_->free_zone1_frames.size() < impl_->cfg.zone1_low_watermark) {
+            impl_->reclaim_deferred_epoch(batch_epoch, static_cast<int>(cur));
+            if (impl_->free_zone1_frames.size() < impl_->cfg.zone1_low_watermark) {
+                impl_->flush_zone1_internal(true);
+            }
         }
-
-        cur_prefetched = next_prefetched;
     }
+
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        settle_compute_slot(s);
+    }
+    impl_->settle_all_pending_evicts();
+    impl_->reclaim_deferred_epoch(impl_->current_epoch, -1);
 
     uint32_t h_fail = 0u;
     impl_->d2h_sync(&h_fail, impl_->d_fail_tmp, sizeof(uint32_t));
@@ -1876,24 +2756,29 @@ void Runtime::evict_cold_vram_to_host(uint32_t target_pages) {
     synchronize();
     if (!impl_->virtual_pools_initialized) return;
     impl_->evict_cold_batch(target_pages);
-    impl_->reclaim_evict_deferred_on_copy(impl_->current_epoch);
+    impl_->reclaim_all_evict_deferred(impl_->current_epoch);
     impl_->reclaim_deferred_epoch(impl_->current_epoch, -1);
 }
 
 void Runtime::reclaim_deferred() {
     synchronize();
     if (!impl_->virtual_pools_initialized) return;
-    impl_->reclaim_evict_deferred_on_copy(impl_->current_epoch);
+    impl_->reclaim_all_evict_deferred(impl_->current_epoch);
     impl_->reclaim_deferred_epoch(impl_->current_epoch, -1);
 }
 
 void Runtime::synchronize() {
     impl_->sync_compute();
-    impl_->sync_copy();
-    impl_->copy_pending[0] = false;
-    impl_->copy_pending[1] = false;
-    impl_->compute_pending[0] = false;
-    impl_->compute_pending[1] = false;
+    impl_->sync_h2d();
+    impl_->sync_d2h();
+    if (impl_->virtual_pools_initialized) {
+        impl_->settle_all_pending_evicts();
+    }
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        impl_->h2d_pending[s] = false;
+        impl_->d2h_pending[s] = false;
+        impl_->compute_pending[s] = false;
+    }
 }
 
 uint32_t Runtime::query_free_zone2_superslabs() {
@@ -1918,11 +2803,12 @@ RuntimeStats Runtime::get_stats() {
     DeferredFreeQueue h_q{};
     impl_->d2h_sync(&h_q, impl_->d_df_queues[impl_->active_df_idx], sizeof(DeferredFreeQueue));
     out.deferred_overflow_errors += h_q.overflow_errors;
-    if (impl_->d_evict_df_queues[impl_->active_evict_df_idx] != nullptr) {
-        DeferredFreeQueue h_evq{};
-        impl_->d2h_sync(
-            &h_evq, impl_->d_evict_df_queues[impl_->active_evict_df_idx], sizeof(DeferredFreeQueue));
-        out.deferred_overflow_errors += h_evq.overflow_errors;
+    for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
+        if (impl_->d_evict_df_queues[s] != nullptr) {
+            DeferredFreeQueue h_evq{};
+            impl_->d2h_sync(&h_evq, impl_->d_evict_df_queues[s], sizeof(DeferredFreeQueue));
+            out.deferred_overflow_errors += h_evq.overflow_errors;
+        }
     }
     return out;
 }
@@ -1941,6 +2827,11 @@ void Runtime::set_buffer_compression_hint(uint32_t buffer_id, CompressionHint hi
     }
 }
 
+void Runtime::set_buffer_extent_hint(uint32_t buffer_id, ExtentHint hint) {
+    assert(impl_->initialized && buffer_id < impl_->buffers.size());
+    impl_->buffers[buffer_id].extent_hint = hint;
+}
+
 void* Runtime::device_native_ptr(uint32_t buffer_id) const {
     assert(impl_->initialized && buffer_id < impl_->buffers.size());
     return impl_->buffers[buffer_id].native_ptr;
@@ -1956,6 +2847,11 @@ CompressionHint Runtime::effective_compression_hint(uint32_t buffer_id) const {
     return impl_->effective_hint_for_buffer(impl_->buffers[buffer_id]);
 }
 
+ExtentHint Runtime::effective_extent_hint(uint32_t buffer_id) const {
+    assert(impl_->initialized && buffer_id < impl_->buffers.size());
+    return impl_->effective_extent_hint_for_buffer(impl_->buffers[buffer_id]);
+}
+
 VramxPTE* Runtime::device_pte_table() const { return impl_->d_pte_table; }
 uint8_t* Runtime::device_zone2_base() const { return impl_->d_alloc.zone2_base; }
 uint8_t* Runtime::device_zone1_base() const { return impl_->d_zone1_base; }
@@ -1965,7 +2861,9 @@ DeferredFreeQueue* Runtime::device_deferred_queue() const {
 }
 uint32_t* Runtime::device_fail_counter() const { return impl_->d_fail_tmp; }
 void* Runtime::compute_stream() const { return reinterpret_cast<void*>(impl_->compute_stream); }
-void* Runtime::copy_stream() const { return reinterpret_cast<void*>(impl_->copy_stream); }
+void* Runtime::copy_stream() const { return reinterpret_cast<void*>(impl_->h2d_stream); }
+void* Runtime::h2d_stream() const { return reinterpret_cast<void*>(impl_->h2d_stream); }
+void* Runtime::d2h_stream() const { return reinterpret_cast<void*>(impl_->d2h_stream); }
 uint32_t Runtime::current_epoch() const { return impl_->current_epoch; }
 
 #ifdef VRAMX_USE_NVRTC

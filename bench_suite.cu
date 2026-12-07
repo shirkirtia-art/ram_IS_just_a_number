@@ -1138,6 +1138,13 @@ struct BenchRow {
     double um_default_ms = -1.0;
     double um_prefetch_ms = -1.0;
     double vramx_ms = -1.0;
+    uint32_t async_engines = 0u;
+    uint64_t pcie_h2d_bytes = 0ull;
+    uint64_t pcie_d2h_bytes = 0ull;
+    uint64_t pcie_h2d_ops = 0ull;
+    uint64_t pcie_d2h_ops = 0ull;
+    uint64_t clockpro_promotions = 0ull;
+    uint64_t eviction_refaults = 0ull;
 };
 
 static double calc_zone2_used_mib(const vramx::RuntimeStats& st) {
@@ -1146,6 +1153,25 @@ static double calc_zone2_used_mib(const vramx::RuntimeStats& st) {
                            ? (st.zone2_total_superslabs - st.free_zone2_superslabs)
                            : 0u;
     return static_cast<double>(used_ss) * 0.25; // 256 KiB per super-slab = 0.25 MiB
+}
+
+static void record_vramx_row_stats(
+        BenchRow& row,
+        const vramx::RuntimeStats& st,
+        double logical_mib) {
+    row.used_native = !st.virtualized_active;
+    row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
+    row.peak_z2_mib = calc_zone2_used_mib(st);
+    row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
+    double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
+    row.ratio = (total_phys_mib > 0.0) ? (logical_mib / total_phys_mib) : 1.0;
+    row.async_engines = st.async_engine_count;
+    row.pcie_h2d_bytes = st.pcie_h2d_bytes;
+    row.pcie_d2h_bytes = st.pcie_d2h_bytes;
+    row.pcie_h2d_ops = st.pcie_h2d_ops;
+    row.pcie_d2h_ops = st.pcie_d2h_ops;
+    row.clockpro_promotions = st.clockpro_hot_promotions;
+    row.eviction_refaults = st.eviction_re_faults;
 }
 
 // ============================================================================
@@ -1340,12 +1366,7 @@ static BenchRow run_stencil_bench(const std::string& src_dir, double virtual_gib
 
         vramx::RuntimeStats st = rt.get_stats();
         assert(st.runtime_errors == 0u);
-        row.used_native = !st.virtualized_active;
-        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
-        row.peak_z2_mib = calc_zone2_used_mib(st);
-        row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
-        row.ratio = (total_phys_mib > 0.0) ? ((virtual_gib * 1024.0) / total_phys_mib) : 1.0;
+        record_vramx_row_stats(row, st, virtual_gib * 1024.0);
 
         uint64_t vx_hash = hash_vramx_buffer(rt, user_mod, g_out.buffer_id, g_out.base_vpage, g_out.num_pages);
         assert(vx_hash == expected_hash);
@@ -1623,12 +1644,7 @@ static BenchRow run_radix_bench(const std::string& src_dir, double virtual_gib) 
         row.vramx_ms = elapsed_ms(t0);
 
         vramx::RuntimeStats st = rt.get_stats();
-        row.used_native = !st.virtualized_active;
-        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
-        row.peak_z2_mib = calc_zone2_used_mib(st);
-        row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
-        row.ratio = (total_phys_mib > 0.0) ? ((virtual_gib * 1024.0) / total_phys_mib) : 1.0;
+        record_vramx_row_stats(row, st, virtual_gib * 1024.0);
 
         uint64_t vx_hash = hash_vramx_buffer(rt, user_mod, k_out.buffer_id, k_out.base_vpage, k_out.num_pages);
         assert(vx_hash == expected_hash);
@@ -1753,7 +1769,9 @@ static BenchRow run_graph_bench(const std::string& src_dir, double virtual_gib) 
 #else
         void* user_mod = nullptr;
 #endif
-        auto props = rt.alloc_buffer<float>(props_elems, vramx::BDI_FLOAT_F32);
+        auto props = rt.alloc_buffer<float>(
+            props_elems, vramx::BDI_FLOAT_F32,
+            vramx::CompressionHint::AUTO, vramx::ExtentHint::PAGE_4KB);
 
         std::vector<vramx::TileTask> init_tasks;
         const uint32_t init_step = 2048u;
@@ -1904,12 +1922,7 @@ static BenchRow run_graph_bench(const std::string& src_dir, double virtual_gib) 
         row.vramx_ms = elapsed_ms(t0);
 
         vramx::RuntimeStats st = rt.get_stats();
-        row.used_native = !st.virtualized_active;
-        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
-        row.peak_z2_mib = calc_zone2_used_mib(st);
-        row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
-        row.ratio = (total_phys_mib > 0.0) ? ((static_cast<double>(props_bytes) / (1024.0 * 1024.0)) / total_phys_mib) : 1.0;
+        record_vramx_row_stats(row, st, static_cast<double>(props_bytes) / (1024.0 * 1024.0));
 
         // Hash check on out_vals
 #ifdef VRAMX_USE_NVRTC
@@ -2099,12 +2112,7 @@ static BenchRow run_incomp_crossover_bench(
         row.vramx_ms = elapsed_ms(t0);
 
         vramx::RuntimeStats st = rt.get_stats();
-        row.used_native = !st.virtualized_active;
-        row.native_mib = static_cast<double>(st.native_direct_bytes) / (1024.0 * 1024.0);
-        row.peak_z2_mib = calc_zone2_used_mib(st);
-        row.host_spill_mib = static_cast<double>(st.host_pool_used_bytes) / (1024.0 * 1024.0);
-        double total_phys_mib = row.native_mib + row.peak_z2_mib + row.host_spill_mib;
-        row.ratio = (total_phys_mib > 0.0) ? ((virtual_gib * 1024.0) / total_phys_mib) : 1.0;
+        record_vramx_row_stats(row, st, virtual_gib * 1024.0);
 
         uint64_t vx_hash = hash_vramx_buffer(rt, user_mod, b_out.buffer_id, b_out.base_vpage, b_out.num_pages);
         assert(vx_hash == expected_hash);
@@ -2139,6 +2147,39 @@ static void print_table(const std::vector<BenchRow>& rows) {
                     nat_buf, um_d_buf, um_p_buf, r.vramx_ms, spd_buf);
     }
     std::printf("=================================================================================================================================================\n");
+    uint32_t engines = 0u;
+    bool has_pcie_or_cp = false;
+    for (const BenchRow& r : rows) {
+        if (r.async_engines > engines) engines = r.async_engines;
+        if (r.pcie_h2d_ops > 0ull || r.pcie_d2h_ops > 0ull || r.clockpro_promotions > 0ull) {
+            has_pcie_or_cp = true;
+        }
+    }
+    if (has_pcie_or_cp || engines > 0u) {
+        std::printf("\n[Phase 2 Telemetry | Async Copy Engines=%u]\n", engines);
+        for (const BenchRow& r : rows) {
+            if (r.used_native && r.pcie_h2d_ops == 0ull && r.pcie_d2h_ops == 0ull) continue;
+            double h2d_mib = static_cast<double>(r.pcie_h2d_bytes) / (1024.0 * 1024.0);
+            double d2h_mib = static_cast<double>(r.pcie_d2h_bytes) / (1024.0 * 1024.0);
+            double avg_h2d_kb = (r.pcie_h2d_ops > 0ull)
+                ? (static_cast<double>(r.pcie_h2d_bytes) / 1024.0 / static_cast<double>(r.pcie_h2d_ops))
+                : 0.0;
+            double avg_d2h_kb = (r.pcie_d2h_ops > 0ull)
+                ? (static_cast<double>(r.pcie_d2h_bytes) / 1024.0 / static_cast<double>(r.pcie_d2h_ops))
+                : 0.0;
+            double sec = r.vramx_ms / 1000.0;
+            double agg_gbs = (sec > 0.0)
+                ? ((static_cast<double>(r.pcie_h2d_bytes + r.pcie_d2h_bytes) / (1024.0 * 1024.0 * 1024.0)) / sec)
+                : 0.0;
+            std::printf("  %-22s %5.1f GiB | H2D=%7.1f MiB/%4lu ops (avg %6.1f KB/op) | D2H=%7.1f MiB/%4lu ops (avg %6.1f KB/op) | AvgPCIe=%.2f GB/s | ClockPro: prom=%lu, refaults=%lu\n",
+                        r.workload.c_str(), r.virtual_gib,
+                        h2d_mib, static_cast<unsigned long>(r.pcie_h2d_ops), avg_h2d_kb,
+                        d2h_mib, static_cast<unsigned long>(r.pcie_d2h_ops), avg_d2h_kb,
+                        agg_gbs,
+                        static_cast<unsigned long>(r.clockpro_promotions),
+                        static_cast<unsigned long>(r.eviction_refaults));
+        }
+    }
 }
 
 int main(int argc, char** argv) {

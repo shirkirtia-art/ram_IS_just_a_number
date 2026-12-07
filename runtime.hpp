@@ -22,6 +22,13 @@ enum AccessMode : uint32_t {
     ACCESS_WRITE_ZONE2_DIRECT = 3u
 };
 
+enum class ExtentHint : uint8_t {
+    AUTO         = 0u, // Default sequential buffers >= 64 MiB to 64/256 KB; sparse/indexed to 4 KB
+    PAGE_4KB     = 1u, // Force 4 KB page batching & eviction granularity
+    EXTENT_64KB  = 2u, // Coalesce 16 contiguous 4 KB pages (64 KB) per extent
+    EXTENT_256KB = 3u  // Coalesce 64 contiguous 4 KB pages (256 KB) per extent
+};
+
 template <typename T>
 struct buffer {
     uint32_t buffer_id = 0u;
@@ -30,6 +37,7 @@ struct buffer {
     size_t count = 0u;
     BdiDomain domain = BDI_UNSIGNED_U32;
     CompressionHint hint = CompressionHint::AUTO;
+    ExtentHint extent_hint = ExtentHint::AUTO;
     T* native_ptr = nullptr;
     bool is_native_direct = false;
     Runtime* owner_rt = nullptr;
@@ -47,6 +55,7 @@ struct buffer {
     }
 
     inline void set_compression_hint(CompressionHint new_hint);
+    inline void set_extent_hint(ExtentHint new_hint);
 };
 
 struct TileSpan {
@@ -70,8 +79,9 @@ struct RuntimeConfig {
     uint32_t zone2_superslabs = 9830u;                    // ~2.4 GiB Zone 2 pool (256 KiB super-slabs)
     uint32_t zone1_frames = 131072u;                      // 512 MiB Zone 1 scratchpad (4 KB frames)
     uint64_t host_pool_bytes = 1024ull * 1024ull * 1024ull; // 1 GiB pinned compressed host pool
-    uint32_t staging_bytes = 16u * 1024u * 1024u;         // 16 MiB per double-buffered staging slot
-    uint32_t max_staging_pages = 4096u;                   // Max pages per bulk H2D/D2H batch
+    uint32_t staging_bytes = 8u * 1024u * 1024u;          // 8 MiB per H2D triple-buffered staging slot
+    uint32_t evict_staging_bytes = 8u * 1024u * 1024u;    // 8 MiB per D2H triple-buffered staging slot
+    uint32_t max_staging_pages = 2048u;                   // Max pages per bulk H2D/D2H batch
     uint32_t zone1_low_watermark = 0u;                    // Auto: zone1_frames / 4
     uint32_t zone2_low_superslab_watermark = 0u;          // Auto: max(8u, zone2_superslabs / 8)
     uint32_t deferred_queue_capacity = 262144u;           // Deferred free entries per ping-pong queue
@@ -103,6 +113,13 @@ struct RuntimeStats {
     uint32_t zone2_total_superslabs = 0u;
     uint64_t native_direct_bytes = 0ull;
     uint64_t demotion_count = 0ull;
+    uint64_t clockpro_hot_promotions = 0ull;
+    uint64_t eviction_re_faults = 0ull;
+    uint64_t pcie_h2d_bytes = 0ull;
+    uint64_t pcie_d2h_bytes = 0ull;
+    uint64_t pcie_h2d_ops = 0ull;
+    uint64_t pcie_d2h_ops = 0ull;
+    uint32_t async_engine_count = 0u;
 };
 
 class Runtime {
@@ -120,19 +137,22 @@ public:
     buffer<T> alloc_buffer(
             size_t count,
             BdiDomain domain = BDI_UNSIGNED_U32,
-            CompressionHint hint = CompressionHint::AUTO) {
+            CompressionHint hint = CompressionHint::AUTO,
+            ExtentHint extent_hint = ExtentHint::AUTO) {
         static_assert((VRAMX_PAGE_BYTES % sizeof(T)) == 0u,
                       "vramx::buffer<T> requires sizeof(T) to divide 4,096 bytes");
         buffer<T> buf{};
         buf.count = count;
         buf.domain = domain;
         buf.hint = hint;
+        buf.extent_hint = extent_hint;
         uint64_t total_bytes = static_cast<uint64_t>(count) * sizeof(T);
         uint32_t num_pages = static_cast<uint32_t>((total_bytes + VRAMX_PAGE_BYTES - 1ull) / VRAMX_PAGE_BYTES);
         if (num_pages == 0u && count > 0u) num_pages = 1u;
         buf.num_pages = num_pages;
         void* raw_native = nullptr;
-        buf.buffer_id = alloc_virtual_range(num_pages, domain, hint, buf.base_vpage, &raw_native);
+        buf.buffer_id = alloc_virtual_range(
+            num_pages, domain, hint, extent_hint, buf.base_vpage, &raw_native);
         buf.native_ptr = reinterpret_cast<T*>(raw_native);
         buf.is_native_direct = (raw_native != nullptr);
         buf.owner_rt = this;
@@ -140,9 +160,11 @@ public:
     }
 
     void set_buffer_compression_hint(uint32_t buffer_id, CompressionHint hint);
+    void set_buffer_extent_hint(uint32_t buffer_id, ExtentHint hint);
     void* device_native_ptr(uint32_t buffer_id) const;
     bool is_buffer_native_direct(uint32_t buffer_id) const;
     CompressionHint effective_compression_hint(uint32_t buffer_id) const;
+    ExtentHint effective_extent_hint(uint32_t buffer_id) const;
 
     template <typename T>
     T* buffer_native_ptr(const buffer<T>& buf) const {
@@ -176,6 +198,8 @@ public:
     uint32_t* device_fail_counter() const;
     void* compute_stream() const;
     void* copy_stream() const;
+    void* h2d_stream() const;
+    void* d2h_stream() const;
     uint32_t current_epoch() const;
 
 #ifdef VRAMX_USE_NVRTC
@@ -205,6 +229,7 @@ private:
         uint32_t num_pages,
         BdiDomain domain,
         CompressionHint hint,
+        ExtentHint extent_hint,
         uint32_t& out_base_vpage,
         void** out_native_ptr);
 
@@ -219,6 +244,14 @@ inline void buffer<T>::set_compression_hint(CompressionHint new_hint) {
         owner_rt->set_buffer_compression_hint(buffer_id, new_hint);
         native_ptr = reinterpret_cast<T*>(owner_rt->device_native_ptr(buffer_id));
         is_native_direct = (native_ptr != nullptr);
+    }
+}
+
+template <typename T>
+inline void buffer<T>::set_extent_hint(ExtentHint new_hint) {
+    extent_hint = new_hint;
+    if (owner_rt != nullptr) {
+        owner_rt->set_buffer_extent_hint(buffer_id, new_hint);
     }
 }
 

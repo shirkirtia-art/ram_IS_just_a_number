@@ -13,9 +13,21 @@ enum CheckoutMode : uint32_t {
     CHECKOUT_DECOMPRESS = 2u  // Decompress/copy old Zone 2 slab into Zone 1 frame
 };
 
+struct PageExtent {
+    uint32_t start_vpage;
+    uint32_t count;
+};
+
 struct CheckoutOp {
     uint32_t vpage_id;
     uint32_t zone1_frame;
+    uint32_t mode; // CheckoutMode
+    uint32_t epoch;
+};
+
+struct CheckoutExtentOp {
+    PageExtent extent;
+    uint32_t start_zone1_frame;
     uint32_t mode; // CheckoutMode
     uint32_t epoch;
 };
@@ -26,6 +38,15 @@ struct FlushOp {
     uint32_t domain; // BdiDomain
     uint32_t epoch;
     uint32_t hint;   // CompressionHint
+};
+
+struct FlushExtentOp {
+    PageExtent extent;
+    uint32_t start_zone1_frame;
+    uint32_t domain; // BdiDomain
+    uint32_t epoch;
+    uint32_t hint;   // CompressionHint
+    uint32_t result_offset;
 };
 
 struct FlushResult {
@@ -129,6 +150,105 @@ extern "C" __global__ void vramx_init_runtime_kernel(
     }
 }
 
+namespace vramx {
+
+VRAMX_D void checkout_one_page(
+        uint32_t vpage_id,
+        uint32_t zone1_frame,
+        uint32_t mode,
+        uint32_t epoch,
+        VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        uint8_t* zone1_base,
+        DeferredFreeQueue* df_queue,
+        uint32_t* fail_count) {
+    uint32_t lane = threadIdx.x & 31u;
+    uint8_t* z1_ptr = zone1_base + (static_cast<uint64_t>(zone1_frame) << VRAMX_PAGE_SHIFT);
+    uint4* z1_u4 = reinterpret_cast<uint4*>(z1_ptr);
+
+    if (mode == CHECKOUT_ZERO) {
+        uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            z1_u4[i * 32u + lane] = zero4;
+        }
+    } else if (mode == CHECKOUT_DECOMPRESS) {
+        VramxPTE cur_pte = pte_table[vpage_id];
+        uint32_t res = cur_pte.residency();
+        if (res == RES_ZERO_ELIDED) {
+            uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                z1_u4[i * 32u + lane] = zero4;
+            }
+        } else if (res == RES_VRAM_COMPRESSED) {
+            if (cur_pte.codec() == CODEC_RAW_4KB) {
+                warp_copy_4kb_u4(z1_ptr, cur_pte.zone2_ptr(zone2_base));
+            } else if (cur_pte.codec() == CODEC_BDI_PACKED) {
+                bool ok = decompress_bdi_page(
+                    reinterpret_cast<uint32_t*>(z1_ptr),
+                    reinterpret_cast<const uint32_t*>(cur_pte.zone2_ptr(zone2_base)));
+                if (!ok && lane == 0u) atomicAdd(fail_count, 1u);
+            } else {
+                if (lane == 0u) atomicAdd(fail_count, 1u);
+            }
+        } else if (res != RES_ZONE1_ACTIVE) {
+            if (lane == 0u) atomicAdd(fail_count, 1u);
+        }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    if (lane == 0u) {
+        VramxPTE new_pte = VramxPTE::make_zone1_active(
+            zone1_frame, true, 0u, 0u, CODEC_RAW_4KB);
+        VramxPTE old_pte = atomic_swap_pte(&pte_table[vpage_id], new_pte);
+        if (df_queue != nullptr) {
+            df_queue->push_if_vram_compressed(old_pte, epoch);
+        }
+    }
+}
+
+VRAMX_D void flush_one_page(
+        uint32_t vpage_id,
+        uint32_t zone1_frame,
+        BdiDomain dom,
+        CompressionHint hint,
+        uint32_t epoch,
+        Zone2SlabAllocator& alloc,
+        VramxPTE* pte_table,
+        const uint8_t* zone1_base,
+        FlushResult* out_result,
+        DeferredFreeQueue* df_queue,
+        uint32_t* fail_count) {
+    uint32_t lane = threadIdx.x & 31u;
+    const uint32_t* z1_words = reinterpret_cast<const uint32_t*>(
+        zone1_base + (static_cast<uint64_t>(zone1_frame) << VRAMX_PAGE_SHIFT));
+
+    bool alloc_failed = false;
+    VramxPTE new_pte = compress_page_and_alloc(
+        alloc, z1_words, dom, false, epoch, &alloc_failed, hint);
+
+    if (alloc_failed) {
+        if (lane == 0u) {
+            *out_result = FlushResult{RES_ZONE1_ACTIVE, CODEC_RAW_4KB, 0u, 1u};
+            atomicAdd(fail_count, 1u);
+        }
+        return;
+    }
+
+    if (lane == 0u) {
+        VramxPTE old_pte = atomic_swap_pte(&pte_table[vpage_id], new_pte);
+        if (df_queue != nullptr) {
+            df_queue->push_if_vram_compressed(old_pte, epoch);
+        }
+        *out_result = FlushResult{
+            new_pte.residency(), new_pte.codec(), new_pte.bursts(), 0u
+        };
+    }
+}
+
+} // namespace vramx
+
 // 1 warp per CheckoutOp: checks out compressed/zero/discarded pages into 4 KB Zone 1 frames.
 extern "C" __global__ void vramx_checkout_to_zone1_kernel(
         const vramx::CheckoutOp* ops,
@@ -139,52 +259,32 @@ extern "C" __global__ void vramx_checkout_to_zone1_kernel(
         vramx::DeferredFreeQueue* df_queue,
         uint32_t* fail_count) {
     uint32_t global_warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    uint32_t lane = threadIdx.x & 31u;
     if (global_warp >= num_ops) return;
 
     vramx::CheckoutOp op = ops[global_warp];
-    uint8_t* z1_ptr = zone1_base + (static_cast<uint64_t>(op.zone1_frame) << vramx::VRAMX_PAGE_SHIFT);
-    uint4* z1_u4 = reinterpret_cast<uint4*>(z1_ptr);
+    vramx::checkout_one_page(
+        op.vpage_id, op.zone1_frame, op.mode, op.epoch,
+        pte_table, zone2_base, zone1_base, df_queue, fail_count);
+}
 
-    if (op.mode == vramx::CHECKOUT_ZERO) {
-        uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-        #pragma unroll
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            z1_u4[i * 32u + lane] = zero4;
-        }
-    } else if (op.mode == vramx::CHECKOUT_DECOMPRESS) {
-        vramx::VramxPTE cur_pte = pte_table[op.vpage_id];
-        uint32_t res = cur_pte.residency();
-        if (res == vramx::RES_ZERO_ELIDED) {
-            uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-            #pragma unroll
-            for (uint32_t i = 0u; i < 8u; ++i) {
-                z1_u4[i * 32u + lane] = zero4;
-            }
-        } else if (res == vramx::RES_VRAM_COMPRESSED) {
-            if (cur_pte.codec() == vramx::CODEC_RAW_4KB) {
-                vramx::warp_copy_4kb_u4(z1_ptr, cur_pte.zone2_ptr(zone2_base));
-            } else if (cur_pte.codec() == vramx::CODEC_BDI_PACKED) {
-                bool ok = vramx::decompress_bdi_page(
-                    reinterpret_cast<uint32_t*>(z1_ptr),
-                    reinterpret_cast<const uint32_t*>(cur_pte.zone2_ptr(zone2_base)));
-                if (!ok && lane == 0u) atomicAdd(fail_count, 1u);
-            } else {
-                if (lane == 0u) atomicAdd(fail_count, 1u);
-            }
-        } else if (res != vramx::RES_ZONE1_ACTIVE) {
-            if (lane == 0u) atomicAdd(fail_count, 1u);
-        }
-    }
-    __syncwarp(0xFFFFFFFFu);
-
-    if (lane == 0u) {
-        vramx::VramxPTE new_pte = vramx::VramxPTE::make_zone1_active(
-            op.zone1_frame, true, 0u, 0u, vramx::CODEC_RAW_4KB);
-        vramx::VramxPTE old_pte = vramx::atomic_swap_pte(&pte_table[op.vpage_id], new_pte);
-        if (df_queue != nullptr) {
-            df_queue->push_if_vram_compressed(old_pte, op.epoch);
-        }
+// 1 CTA (8 warps = 256 threads) per contiguous PageExtent: checks out up to 256 KB contiguous runs.
+extern "C" __global__ void vramx_checkout_extents_to_zone1_kernel(
+        const vramx::CheckoutExtentOp* ops,
+        uint32_t num_ops,
+        vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        uint8_t* zone1_base,
+        vramx::DeferredFreeQueue* df_queue,
+        uint32_t* fail_count) {
+    uint32_t op_idx = blockIdx.x;
+    if (op_idx >= num_ops) return;
+    vramx::CheckoutExtentOp op = ops[op_idx];
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t warps_per_blk = blockDim.x >> 5;
+    for (uint32_t p = wib; p < op.extent.count; p += warps_per_blk) {
+        vramx::checkout_one_page(
+            op.extent.start_vpage + p, op.start_zone1_frame + p, op.mode, op.epoch,
+            pte_table, zone2_base, zone1_base, df_queue, fail_count);
     }
 }
 
@@ -199,37 +299,38 @@ extern "C" __global__ void vramx_flush_zone1_to_zone2_kernel(
         vramx::DeferredFreeQueue* df_queue,
         uint32_t* fail_count) {
     uint32_t global_warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-    uint32_t lane = threadIdx.x & 31u;
     if (global_warp >= num_ops) return;
 
     vramx::FlushOp op = ops[global_warp];
-    const uint32_t* z1_words = reinterpret_cast<const uint32_t*>(
-        zone1_base + (static_cast<uint64_t>(op.zone1_frame) << vramx::VRAMX_PAGE_SHIFT));
+    vramx::flush_one_page(
+        op.vpage_id, op.zone1_frame,
+        static_cast<vramx::BdiDomain>(op.domain),
+        static_cast<vramx::CompressionHint>(op.hint & 0xFFu),
+        op.epoch,
+        alloc, pte_table, zone1_base, &results[global_warp], df_queue, fail_count);
+}
+
+// 1 CTA (8 warps = 256 threads) per contiguous FlushExtentOp: compresses up to 256 KB runs into Zone 2.
+extern "C" __global__ void vramx_flush_extents_to_zone2_kernel(
+        vramx::Zone2SlabAllocator alloc,
+        const vramx::FlushExtentOp* ops,
+        uint32_t num_ops,
+        vramx::VramxPTE* pte_table,
+        const uint8_t* zone1_base,
+        vramx::FlushResult* results,
+        vramx::DeferredFreeQueue* df_queue,
+        uint32_t* fail_count) {
+    uint32_t op_idx = blockIdx.x;
+    if (op_idx >= num_ops) return;
+    vramx::FlushExtentOp op = ops[op_idx];
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t warps_per_blk = blockDim.x >> 5;
     vramx::BdiDomain dom = static_cast<vramx::BdiDomain>(op.domain);
     vramx::CompressionHint hint = static_cast<vramx::CompressionHint>(op.hint & 0xFFu);
-
-    bool alloc_failed = false;
-    vramx::VramxPTE new_pte = vramx::compress_page_and_alloc(
-        alloc, z1_words, dom, false, op.epoch, &alloc_failed, hint);
-
-    if (alloc_failed) {
-        if (lane == 0u) {
-            results[global_warp] = vramx::FlushResult{
-                vramx::RES_ZONE1_ACTIVE, vramx::CODEC_RAW_4KB, 0u, 1u
-            };
-            atomicAdd(fail_count, 1u);
-        }
-        return;
-    }
-
-    if (lane == 0u) {
-        vramx::VramxPTE old_pte = vramx::atomic_swap_pte(&pte_table[op.vpage_id], new_pte);
-        if (df_queue != nullptr) {
-            df_queue->push_if_vram_compressed(old_pte, op.epoch);
-        }
-        results[global_warp] = vramx::FlushResult{
-            new_pte.residency(), new_pte.codec(), new_pte.bursts(), 0u
-        };
+    for (uint32_t p = wib; p < op.extent.count; p += warps_per_blk) {
+        vramx::flush_one_page(
+            op.extent.start_vpage + p, op.start_zone1_frame + p, dom, hint, op.epoch,
+            alloc, pte_table, zone1_base, &results[op.result_offset + p], df_queue, fail_count);
     }
 }
 
