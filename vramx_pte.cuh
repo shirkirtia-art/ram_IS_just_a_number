@@ -50,7 +50,8 @@ enum VramxResidency : uint32_t {
     RES_VRAM_COMPRESSED = 1u, // Resident in Zone 2 compressed super-slabs
     RES_ZONE1_ACTIVE    = 2u, // Checked out uncompressed in Zone 1 for STG / atomics
     RES_HOST_BACKED     = 3u, // Evicted to compressed pinned System RAM pool
-    RES_NATIVE_DIRECT   = 4u  // Host-tracked native GPU buffer (bypasses PTE/Zone1/Zone2)
+    RES_NATIVE_DIRECT   = 4u, // Host-tracked native GPU buffer (bypasses PTE/Zone1/Zone2)
+    RES_DISK_BACKED     = 5u  // Evicted to Tier-4 NVMe DiskSlabPool (bit0 of word1 when raw_res==3)
 };
 
 enum class CompressionHint : uint8_t {
@@ -100,12 +101,12 @@ VRAMX_HD uint32_t size_class_bursts(int cls) {
 
 // Union 8-byte Page Table Entry (128 MiB metadata for 64 GiB virtual address space).
 // Fixed bit positions across ALL residency states:
-//   word0[26:0]  : vram_slab_32B (Zone 2) or host_slab_lo (RES_HOST_BACKED)
-//   word0[28:27] : residency (VramxResidency)
+//   word0[26:0]  : vram_slab_32B (Zone 2) or host/disk slab_lo (RES_HOST_BACKED / RES_DISK_BACKED)
+//   word0[28:27] : raw residency (0..3; raw==3 & word1[0]==1 => RES_DISK_BACKED)
 //   word0[30:29] : codec (VramxCodec)
 //   word0[31]    : dirty flag
-//   word1[7:0]   : burst_count_32B (0..128; quantized size-class burst count for VRAM_COMPRESSED)
-//   word1[31:8]  : zone1_slot_or_epoch or host_slab_hi (RES_HOST_BACKED)
+//   word1[7:0]   : burst_count_32B (quantized multiples of 4: 0..128; bit0 distinguishes Disk vs Host when raw_res==3)
+//   word1[31:8]  : zone1_slot_or_epoch or host/disk slab_hi (RES_HOST_BACKED / RES_DISK_BACKED)
 struct VRAMX_ALIGN(8) VramxPTE {
     uint32_t word0;
     uint32_t word1;
@@ -113,10 +114,19 @@ struct VRAMX_ALIGN(8) VramxPTE {
     static constexpr uint32_t kSlabLoMask = 0x07FFFFFFu; // 27 bits
     static constexpr uint32_t kSlotHiMask = 0x00FFFFFFu; // 24 bits
 
-    VRAMX_HD uint32_t residency() const { return (word0 >> 27) & 0x3u; }
+    VRAMX_HD uint32_t residency() const {
+        uint32_t raw = (word0 >> 27) & 0x3u;
+        if (raw == RES_HOST_BACKED && (word1 & 0x1u) != 0u) {
+            return RES_DISK_BACKED;
+        }
+        return raw;
+    }
     VRAMX_HD uint32_t codec() const { return (word0 >> 29) & 0x3u; }
     VRAMX_HD bool dirty() const { return ((word0 >> 31) & 0x1u) != 0u; }
-    VRAMX_HD uint32_t bursts() const { return word1 & 0xFFu; }
+    VRAMX_HD uint32_t bursts() const {
+        uint32_t raw = (word0 >> 27) & 0x3u;
+        return (raw == RES_HOST_BACKED) ? (word1 & 0xFEu) : (word1 & 0xFFu);
+    }
     VRAMX_HD uint32_t vram_slab_32B() const { return word0 & kSlabLoMask; }
     VRAMX_HD uint32_t slot_or_epoch() const { return word1 >> 8; }
 
@@ -125,7 +135,7 @@ struct VRAMX_ALIGN(8) VramxPTE {
         return static_cast<uint64_t>(vram_slab_32B()) << VRAMX_BURST_SHIFT;
     }
 
-    // 51-bit 32-byte-aligned compressed host slab index (up to 64 PiB) when RES_HOST_BACKED
+    // 51-bit 32-byte-aligned compressed host/disk slab index (up to 64 PiB)
     VRAMX_HD uint64_t host_slab_idx_32B() const {
         uint64_t lo = static_cast<uint64_t>(word0 & kSlabLoMask);
         uint64_t hi = static_cast<uint64_t>(word1 >> 8);
@@ -134,6 +144,14 @@ struct VRAMX_ALIGN(8) VramxPTE {
 
     VRAMX_HD uint64_t host_offset_bytes() const {
         return host_slab_idx_32B() << VRAMX_BURST_SHIFT;
+    }
+
+    VRAMX_HD uint64_t disk_slab_idx_32B() const {
+        return host_slab_idx_32B();
+    }
+
+    VRAMX_HD uint64_t disk_offset_bytes() const {
+        return disk_slab_idx_32B() << VRAMX_BURST_SHIFT;
     }
 
     VRAMX_D uint8_t* zone2_ptr(uint8_t* zone2_base_ptr) const {
@@ -217,7 +235,24 @@ struct VRAMX_ALIGN(8) VramxPTE {
                     ((static_cast<uint32_t>(RES_HOST_BACKED) & 0x3u) << 27) |
                     ((static_cast<uint32_t>(codec_type) & 0x3u) << 29) |
                     ((is_dirty ? 1u : 0u) << 31);
-        pte.word1 = (q_bursts & 0xFFu) | (hi << 8);
+        pte.word1 = (q_bursts & 0xFEu) | (hi << 8);
+        return pte;
+    }
+
+    VRAMX_HD static VramxPTE make_disk_backed(
+            uint64_t disk_slab_idx_32B,
+            uint32_t raw_bursts,
+            VramxCodec codec_type,
+            bool is_dirty = false) {
+        uint32_t q_bursts = quantize_bursts(raw_bursts);
+        uint32_t lo = static_cast<uint32_t>(disk_slab_idx_32B & kSlabLoMask);
+        uint32_t hi = static_cast<uint32_t>((disk_slab_idx_32B >> 27) & kSlotHiMask);
+        VramxPTE pte;
+        pte.word0 = lo |
+                    ((static_cast<uint32_t>(RES_HOST_BACKED) & 0x3u) << 27) |
+                    ((static_cast<uint32_t>(codec_type) & 0x3u) << 29) |
+                    ((is_dirty ? 1u : 0u) << 31);
+        pte.word1 = (q_bursts & 0xFEu) | 0x1u | (hi << 8);
         return pte;
     }
 };

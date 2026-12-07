@@ -756,6 +756,71 @@ extern "C" __global__ void vramx_hash_u32_kernel(
     }
 }
 
+// Analytical bit-exact verifier for 20.0 GiB 3D Jacobi Stencil output without 20 GiB baseline RAM
+extern "C" __global__ void vramx_verify_stencil_analytic_kernel(
+        const vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        const uint8_t* zone1_base,
+        uint32_t out_base_vpage,
+        uint32_t nz,
+        uint32_t z_start,
+        uint32_t z_count,
+        uint32_t* fail_count) {
+    __shared__ alignas(16) float smem_out[4][vramx::VRAMX_PAGE_WORDS];
+    __shared__ vramx::WarpTlbEntry smem_tlb[4][vramx::VRAMX_WARP_TLB_ENTRIES];
+    uint32_t wib = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t gw = blockIdx.x * 4u + wib;
+    uint32_t total_tiles = z_count * 64u;
+    if (gw >= total_tiles) return;
+
+    vramx::warp_tlb_invalidate(smem_tlb[wib]);
+    uint32_t z = z_start + (gw >> 6);
+    uint32_t tile_xy = gw & 63u;
+    uint32_t tx = tile_xy & 7u;
+    uint32_t ty = tile_xy >> 3;
+    uint32_t pg_c = z * 64u + ty * 8u + tx;
+
+    auto view = vramx::page_view<float>::acquire_read(
+        smem_tlb[wib], pte_table, out_base_vpage + pg_c, zone2_base, zone1_base, smem_out[wib]);
+    if (!view.ok) {
+        if (lane == 0u) atomicAdd(fail_count, 1u);
+        return;
+    }
+
+    uint32_t zm = (z > 0u) ? (z - 1u) : 0u;
+    uint32_t zp = (z + 1u < nz) ? (z + 1u) : (nz - 1u);
+    uint32_t txm = (tx > 0u) ? (tx - 1u) : 0u;
+    uint32_t txp = (tx < 7u) ? (tx + 1u) : 7u;
+    uint32_t tym = (ty > 0u) ? (ty - 1u) : 0u;
+    uint32_t typ = (ty < 7u) ? (ty + 1u) : 7u;
+
+    uint32_t pg_zm = zm * 64u + ty * 8u + tx;
+    uint32_t pg_zp = zp * 64u + ty * 8u + tx;
+    uint32_t pg_xm = z  * 64u + ty * 8u + txm;
+    uint32_t pg_xp = z  * 64u + ty * 8u + txp;
+    uint32_t pg_ym = z  * 64u + tym * 8u + tx;
+    uint32_t pg_yp = z  * 64u + typ * 8u + tx;
+
+    for (uint32_t y = 0u; y < 32u; ++y) {
+        uint32_t idx = y * 32u + lane;
+        float c   = gen_stencil_f32(pg_c, idx);
+        float x_m = (lane > 0u) ? gen_stencil_f32(pg_c, idx - 1u) : ((tx > 0u) ? gen_stencil_f32(pg_xm, y * 32u + 31u) : c);
+        float x_p = (lane < 31u) ? gen_stencil_f32(pg_c, idx + 1u) : ((tx < 7u) ? gen_stencil_f32(pg_xp, y * 32u + 0u) : c);
+        float y_m = (y > 0u) ? gen_stencil_f32(pg_c, (y - 1u) * 32u + lane) : ((ty > 0u) ? gen_stencil_f32(pg_ym, 31u * 32u + lane) : c);
+        float y_p = (y < 31u) ? gen_stencil_f32(pg_c, (y + 1u) * 32u + lane) : ((ty < 7u) ? gen_stencil_f32(pg_yp, 0u * 32u + lane) : c);
+        float v_zm = gen_stencil_f32(pg_zm, idx);
+        float v_zp = gen_stencil_f32(pg_zp, idx);
+        float xy = 2.0f * c + x_m + x_p + y_m + y_p;
+        float exp_val = ((xy + v_zm) + v_zp) * 0.125f;
+        uint32_t got_bits = __float_as_uint(view[idx]);
+        uint32_t exp_bits = __float_as_uint(exp_val);
+        if (got_bits != exp_bits) {
+            atomicAdd(fail_count, 1u);
+        }
+    }
+}
+
 #endif // __CUDACC__ || __CUDACC_RTC__
 
 // ============================================================================
@@ -2179,13 +2244,189 @@ static void print_table(const std::vector<BenchRow>& rows) {
     }
 }
 
+static void run_nvme_20g_bench(const std::string& src_dir) {
+    const double virtual_gib = 20.0;
+    uint32_t nz = static_cast<uint32_t>(std::llround(virtual_gib * 2048.0)); // 40,960 slices = 10 GiB in + 10 GiB out
+    uint32_t grid_pages = nz * 64u;
+    size_t grid_elems = static_cast<size_t>(grid_pages) * vramx::VRAMX_PAGE_WORDS;
+
+    vramx::RuntimeConfig cfg = make_safe_rtx2050_config(src_dir);
+    cfg.enable_native_fast_path = false;
+    cfg.max_virtual_pages = 8388608u;              // 32 GiB virtual space
+    cfg.host_pool_bytes = 4ULL << 30;              // 4.0 GiB pinned Host RAM
+    cfg.disk_pool_bytes = 16ULL << 30;             // 16.0 GiB Tier-4 NVMe swap
+    cfg.disk_pool_path = "/tmp/vramx_nvme_20g_bench.bin";
+
+    vramx::Runtime rt;
+    rt.init(cfg);
+    vramx::RuntimeConfig rc = rt.resolved_config();
+    std::printf("\n=================================================================================================\n");
+    std::printf("libvramx Tier-4 NVMe Out-of-Core Benchmark: %.1f GiB 3D Jacobi Stencil (RTX 2050 4 GB VRAM)\n", virtual_gib);
+    std::printf("[Config] Zone2=%u slabs (%.1f MiB), Zone1=%.1f MiB, Host=%.1f GiB, NVMe=%.1f GiB\n",
+                rc.zone2_superslabs, rc.zone2_superslabs * 0.25,
+                rc.zone1_frames * 4096.0 / (1024.0 * 1024.0),
+                static_cast<double>(rc.host_pool_bytes) / (1024.0 * 1024.0 * 1024.0),
+                static_cast<double>(rc.disk_pool_bytes) / (1024.0 * 1024.0 * 1024.0));
+    std::fflush(stdout);
+
+#ifdef VRAMX_USE_NVRTC
+    void* user_mod = rt.compile_cuda_module(src_dir + "/bench_suite.cu");
+    CUdeviceptr dp_fail = 0;
+    CHECK_CU_B(cuMemAlloc(&dp_fail, sizeof(uint32_t)));
+    CHECK_CU_B(cuMemsetD8(dp_fail, 0, sizeof(uint32_t)));
+    uint32_t* d_fail = reinterpret_cast<uint32_t*>(dp_fail);
+#else
+    void* user_mod = nullptr;
+    uint32_t* d_fail = nullptr;
+    CHECK_RT_B(cudaMalloc(&d_fail, sizeof(uint32_t)));
+    CHECK_RT_B(cudaMemset(d_fail, 0, sizeof(uint32_t)));
+#endif
+
+    auto g_in = rt.alloc_buffer<float>(grid_elems, vramx::BDI_FLOAT_F32);
+    auto g_out = rt.alloc_buffer<float>(grid_elems, vramx::BDI_FLOAT_F32);
+
+    std::vector<vramx::TileTask> init_tasks;
+    const uint32_t init_step = 2048u;
+    for (uint32_t off = 0u; off < grid_pages; off += init_step) {
+        uint32_t cnt = std::min(init_step, grid_pages - off);
+        init_tasks.push_back(vramx::TileTask{
+            g_in.buffer_id, off, cnt, vramx::ACCESS_WRITE_DISCARD,
+            [=](vramx::Runtime& r, uint32_t, void* stream) {
+                const vramx::VramxPTE* ptes = r.device_pte_table();
+                uint8_t* z1 = r.device_zone1_base();
+                uint32_t bv = g_in.base_vpage, vo = off, pc = cnt;
+                float* nat = r.buffer_native_ptr(g_in);
+                uint32_t blks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                void* args[] = {&ptes, &z1, &bv, &vo, &pc, &nat};
+                r.launch_kernel(user_mod, "vramx_init_stencil_kernel", blks, 128u, 0u, stream, args);
+#else
+                vramx_init_stencil_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                    ptes, z1, bv, vo, pc, nat);
+#endif
+            }
+        });
+    }
+    rt.submit(init_tasks);
+    rt.flush_zone1();
+
+    auto t0 = std::chrono::steady_clock::now();
+    std::vector<vramx::TileTask> stencil_tasks;
+    const uint32_t tile_z = 16u;
+    for (uint32_t z0 = 0u; z0 < nz; z0 += tile_z) {
+        uint32_t zc = std::min(tile_z, nz - z0);
+        uint32_t iz0 = (z0 > 0u) ? (z0 - 1u) : 0u;
+        uint32_t iz1 = std::min(nz, z0 + zc + 1u);
+        stencil_tasks.push_back(vramx::TileTask{
+            g_out.buffer_id, z0 * 64u, zc * 64u, vramx::ACCESS_WRITE_ZONE2_DIRECT,
+            [=](vramx::Runtime& r, uint32_t, void* stream) {
+                vramx::Zone2SlabAllocator alloc = r.device_allocator();
+                vramx::VramxPTE* ptes = r.device_pte_table();
+                const uint8_t* z1 = r.device_zone1_base();
+                vramx::DeferredFreeQueue* dfq = r.device_deferred_queue();
+                uint32_t ep = r.current_epoch();
+                uint32_t* fc = r.device_fail_counter();
+                uint32_t in_bv = g_in.base_vpage, out_bv = g_out.base_vpage;
+                uint32_t n_z = nz, zs = z0, zcnt = zc;
+                const float* in_nat = r.buffer_native_ptr(g_in);
+                float* out_nat = r.buffer_native_ptr(g_out);
+                uint32_t blks = (zc * 64u + 1u) / 2u;
+#ifdef VRAMX_USE_NVRTC
+                void* args[] = {&alloc, &ptes, &z1, &dfq, &ep, &fc, &in_bv, &out_bv, &n_z, &zs, &zcnt, &in_nat, &out_nat};
+                r.launch_kernel(user_mod, "vramx_stencil_7pt_kernel", blks, 64u, 0u, stream, args);
+#else
+                vramx_stencil_7pt_kernel<<<blks, 64u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                    alloc, ptes, z1, dfq, ep, fc, in_bv, out_bv, n_z, zs, zcnt, in_nat, out_nat);
+#endif
+            },
+            {vramx::TileSpan{g_in.buffer_id, iz0 * 64u, (iz1 - iz0) * 64u, vramx::ACCESS_READ_ONLY}}
+        });
+    }
+    rt.submit(stencil_tasks);
+    rt.synchronize();
+    double jacobi_ms = elapsed_ms(t0);
+    vramx::RuntimeStats st_mid = rt.get_stats();
+
+    // Verify all 10.0 GiB output grid (20.0 GiB total working set) bit-for-bit across Zone2+Host+NVMe
+    std::vector<vramx::TileTask> ver_tasks;
+    for (uint32_t z0 = 0u; z0 < nz; z0 += 32u) {
+        uint32_t zc = std::min(32u, nz - z0);
+        ver_tasks.push_back(vramx::TileTask{
+            g_out.buffer_id, z0 * 64u, zc * 64u, vramx::ACCESS_READ_ONLY,
+            [=](vramx::Runtime& r, uint32_t, void* stream) {
+                const vramx::VramxPTE* ptes = r.device_pte_table();
+                const uint8_t* z2 = r.device_zone2_base();
+                const uint8_t* z1 = r.device_zone1_base();
+                uint32_t out_bv = g_out.base_vpage, n_z = nz, zs = z0, zcnt = zc;
+                uint32_t* df = d_fail;
+                uint32_t blks = (zc * 64u + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                void* args[] = {&ptes, &z2, &z1, &out_bv, &n_z, &zs, &zcnt, &df};
+                r.launch_kernel(user_mod, "vramx_verify_stencil_analytic_kernel", blks, 128u, 0u, stream, args);
+#else
+                vramx_verify_stencil_analytic_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                    ptes, z2, z1, out_bv, n_z, zs, zcnt, df);
+#endif
+            }
+        });
+    }
+    rt.submit(ver_tasks);
+    rt.synchronize();
+
+    uint32_t h_fail = 0u;
+#ifdef VRAMX_USE_NVRTC
+    CHECK_CU_B(cuMemcpyDtoH(&h_fail, dp_fail, sizeof(uint32_t)));
+    CHECK_CU_B(cuMemFree(dp_fail));
+#else
+    CHECK_RT_B(cudaMemcpy(&h_fail, d_fail, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CHECK_RT_B(cudaFree(d_fail));
+#endif
+    vramx::RuntimeStats st_end = rt.get_stats();
+    assert(h_fail == 0u);
+    assert(st_end.runtime_errors == 0u);
+    assert(st_end.disk_write_bytes > 0ull);
+    assert(st_end.disk_read_bytes > 0ull);
+
+    double logical_gb = virtual_gib * 1.073741824;
+    double jacobi_sec = jacobi_ms / 1000.0;
+    double eff_gbps = (logical_gb / 2.0) / jacobi_sec; // 10 GiB read + 10 GiB write = 20 GiB total
+    double io_gbps = (logical_gb) / jacobi_sec;
+    std::printf("Elapsed=%.1f ms | Virtual Throughput=%.2f GB/s (%.2f GB/s R+W) | io_uring=%d\n",
+                jacobi_ms, eff_gbps, io_gbps, st_end.io_uring_active ? 1 : 0);
+    std::printf("Zone2=%.1f MiB | HostMid=%.1f MiB | DiskBackedMid=%u pages | PeakDisk=%.1f MiB\n",
+                calc_zone2_used_mib(st_mid),
+                static_cast<double>(st_mid.host_pool_used_bytes) / (1024.0 * 1024.0),
+                st_mid.disk_backed_pages,
+                static_cast<double>(st_end.peak_disk_used_bytes) / (1024.0 * 1024.0));
+    std::printf("NVMe Write=%.1f MiB (%lu ops) | NVMe Read=%.1f MiB (%lu ops) | BitDiffs=%u\n",
+                static_cast<double>(st_end.disk_write_bytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long>(st_end.disk_write_ops),
+                static_cast<double>(st_end.disk_read_bytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long>(st_end.disk_read_ops),
+                h_fail);
+    std::printf("=================================================================================================\n");
+    std::printf("\n20.0 GiB TIER-4 NVME OUT-OF-CORE BENCHMARK PASSED ON RTX 2050 (0 bit diffs)\n");
+
+#ifdef VRAMX_USE_NVRTC
+    rt.unload_cuda_module(user_mod);
+#endif
+    rt.shutdown();
+}
+
 int main(int argc, char** argv) {
     std::string src_dir = resolve_source_dir_b(argc > 0 ? argv[0] : nullptr);
     bool incomp_virt_only = false;
+    bool nvme_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--incomp-virt-only") == 0) {
             incomp_virt_only = true;
+        } else if (std::strcmp(argv[i], "--nvme-bench") == 0) {
+            nvme_bench = true;
         }
+    }
+    if (nvme_bench) {
+        run_nvme_20g_bench(src_dir);
+        return 0;
     }
     vramx::DeviceCapabilities caps = vramx::Runtime::query_device_capabilities(0);
     std::printf("[DeviceCapabilities] GPU=\"%s\" sm_%d%d | VRAM=%.1f/%.1f MiB | SMs=%d Warp=%d Engines=%d | SMEM=%d/%d KB | PeakVRAM=%.1f GB/s\n",

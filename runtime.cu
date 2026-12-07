@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 #include "runtime_kernels.cuh"
+#include "disk_pool.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -72,49 +73,86 @@ static std::string load_text_file(const std::string& path) {
 }
 
 // Host-side pinned slab pool mirroring Zone 2's 12 quantized burst size classes
+// with O(1) per-superslab tracking and full cross-class super-slab unbinding/recycling.
 class HostSlabPool {
 public:
     void init(uint8_t* pinned_base, uint64_t pool_bytes) {
         base_ = pinned_base;
         max_superslabs_ = pool_bytes / VRAMX_SUPERSLAB_BYTES;
-        next_superslab_ = 0ull;
         used_bytes_ = 0ull;
+        ss_.assign(static_cast<size_t>(max_superslabs_), HostSuperSlab{});
+        unbound_ss_.clear();
+        unbound_ss_.reserve(static_cast<size_t>(max_superslabs_));
+        for (uint64_t i = max_superslabs_; i > 0ull; --i) {
+            unbound_ss_.push_back(static_cast<uint32_t>(i - 1ull));
+        }
         for (uint32_t c = 0u; c < VRAMX_NUM_SIZE_CLASSES; ++c) {
-            free_lists_[c].clear();
+            avail_ss_[c].clear();
         }
     }
 
     uint64_t alloc_host_slab(uint32_t raw_bursts) {
         int cls = burst_to_size_class(raw_bursts);
-        if (cls < 0) return UINT64_MAX;
+        if (cls < 0 || max_superslabs_ == 0ull) return UINT64_MAX;
         uint32_t cb = size_class_bursts(cls);
 
-        if (free_lists_[cls].empty()) {
-            if (next_superslab_ >= max_superslabs_) {
-                return UINT64_MAX;
-            }
-            uint64_t ss_idx = next_superslab_++;
-            uint64_t base_burst = ss_idx << VRAMX_SUPERSLAB_SHIFT;
+        if (avail_ss_[cls].empty()) {
+            if (unbound_ss_.empty()) return UINT64_MAX;
+            uint32_t ss_idx = unbound_ss_.back();
+            unbound_ss_.pop_back();
+            HostSuperSlab& hs = ss_[ss_idx];
+            hs.cls = static_cast<int8_t>(cls);
+            hs.active = 0u;
             uint32_t n_slots = slots_in_superslab(cls);
-            free_lists_[cls].reserve(n_slots);
-            // Push in reverse so low addresses pop first
+            hs.free_offsets.reserve(n_slots);
+            hs.free_offsets.clear();
             for (uint32_t i = n_slots; i > 0u; --i) {
-                free_lists_[cls].push_back(base_burst + static_cast<uint64_t>(i - 1u) * cb);
+                hs.free_offsets.push_back((i - 1u) * cb);
             }
+            hs.in_avail = true;
+            hs.avail_pos = static_cast<uint32_t>(avail_ss_[cls].size());
+            avail_ss_[cls].push_back(ss_idx);
         }
-        uint64_t slab_idx = free_lists_[cls].back();
-        free_lists_[cls].pop_back();
+
+        uint32_t ss_idx = avail_ss_[cls].back();
+        HostSuperSlab& hs = ss_[ss_idx];
+        uint32_t off = hs.free_offsets.back();
+        hs.free_offsets.pop_back();
+        hs.active++;
+        if (hs.free_offsets.empty()) {
+            remove_from_avail(ss_idx, cls);
+        }
         used_bytes_ += static_cast<uint64_t>(cb) * VRAMX_BURST_BYTES;
-        return slab_idx;
+        return (static_cast<uint64_t>(ss_idx) << VRAMX_SUPERSLAB_SHIFT) | static_cast<uint64_t>(off);
     }
 
     void free_host_slab(uint64_t host_slab_idx_32B, uint32_t quantized_bursts) {
         int cls = burst_to_size_class(quantized_bursts);
         if (cls < 0) return;
+        uint32_t ss_idx = static_cast<uint32_t>(host_slab_idx_32B >> VRAMX_SUPERSLAB_SHIFT);
+        uint32_t off = static_cast<uint32_t>(host_slab_idx_32B & ((1ull << VRAMX_SUPERSLAB_SHIFT) - 1ull));
+        if (ss_idx >= ss_.size()) return;
+
+        HostSuperSlab& hs = ss_[ss_idx];
         uint32_t cb = size_class_bursts(cls);
-        free_lists_[cls].push_back(host_slab_idx_32B);
         uint64_t bytes = static_cast<uint64_t>(cb) * VRAMX_BURST_BYTES;
         used_bytes_ = (used_bytes_ >= bytes) ? (used_bytes_ - bytes) : 0ull;
+
+        hs.free_offsets.push_back(off);
+        if (hs.active > 0u) hs.active--;
+
+        if (hs.active == 0u) {
+            if (hs.in_avail) {
+                remove_from_avail(ss_idx, hs.cls);
+            }
+            hs.cls = -1;
+            hs.free_offsets.clear();
+            unbound_ss_.push_back(ss_idx);
+        } else if (!hs.in_avail) {
+            hs.in_avail = true;
+            hs.avail_pos = static_cast<uint32_t>(avail_ss_[cls].size());
+            avail_ss_[cls].push_back(ss_idx);
+        }
     }
 
     uint8_t* ptr_from_idx(uint64_t host_slab_idx_32B) const {
@@ -122,21 +160,43 @@ public:
     }
 
     uint64_t used_bytes() const { return used_bytes_; }
+    uint64_t capacity_bytes() const { return max_superslabs_ * VRAMX_SUPERSLAB_BYTES; }
 
 private:
+    struct HostSuperSlab {
+        int8_t cls = -1;
+        bool in_avail = false;
+        uint16_t active = 0u;
+        uint32_t avail_pos = 0u;
+        std::vector<uint32_t> free_offsets;
+    };
+
+    void remove_from_avail(uint32_t ss_idx, int cls) {
+        if (cls < 0 || !ss_[ss_idx].in_avail) return;
+        std::vector<uint32_t>& vec = avail_ss_[cls];
+        uint32_t pos = ss_[ss_idx].avail_pos;
+        uint32_t back = vec.back();
+        vec[pos] = back;
+        ss_[back].avail_pos = pos;
+        vec.pop_back();
+        ss_[ss_idx].in_avail = false;
+    }
+
     uint8_t* base_ = nullptr;
     uint64_t max_superslabs_ = 0ull;
-    uint64_t next_superslab_ = 0ull;
     uint64_t used_bytes_ = 0ull;
-    std::vector<uint64_t> free_lists_[VRAMX_NUM_SIZE_CLASSES];
+    std::vector<HostSuperSlab> ss_;
+    std::vector<uint32_t> unbound_ss_;
+    std::vector<uint32_t> avail_ss_[VRAMX_NUM_SIZE_CLASSES];
 };
 
 static constexpr uint8_t kClockFlagRef      = 0x01u;
 static constexpr uint8_t kClockFlagHot      = 0x02u;
 static constexpr uint8_t kClockFlagInClock  = 0x04u;
 static constexpr uint8_t kClockFlagInGhost  = 0x08u;
-static constexpr uint8_t kClockFlagEvicting = 0x10u;
-static constexpr uint8_t kClockFlagInFlight = 0x20u;
+static constexpr uint8_t kClockFlagEvicting    = 0x10u;
+static constexpr uint8_t kClockFlagInFlight    = 0x20u;
+static constexpr uint8_t kClockFlagInHostQueue = 0x40u;
 
 struct HostPageState {
     uint8_t residency = RES_ZERO_ELIDED;
@@ -152,6 +212,7 @@ struct HostPageState {
     uint32_t evict_epoch = 0u;
     uint32_t last_touch_seq = 0u;
     uint64_t host_slab_idx_32B = 0ull;
+    uint64_t disk_slab_idx_32B = 0ull;
 };
 
 static constexpr uint32_t kPageChunkShift = 10u; // 1,024 pages per host directory chunk
@@ -178,6 +239,9 @@ struct BufferDesc {
     ExtentHint extent_hint = ExtentHint::AUTO;
     void* native_ptr = nullptr;
     size_t native_bytes = 0ull;
+    size_t byte_size = 0ull;
+    bool freed = false;
+    std::vector<void*> materialized_ptrs{};
     uint32_t flush_eval_count = 0u;
     uint32_t flush_raw_count = 0u;
     bool auto_uncompressed = false;
@@ -304,6 +368,8 @@ struct Runtime::Impl {
     int live_arch = 86;
     bool initialized = false;
     bool virtual_pools_initialized = false;
+    bool owns_ctx = true;
+    bool pushed_primary_ctx = false;
     size_t native_budget_bytes = 0ull;
     size_t total_native_bytes = 0ull;
     uint32_t effective_evict_staging_bytes = 0u;
@@ -334,6 +400,9 @@ struct Runtime::Impl {
     CUfunction fn_restore{};
     CUfunction fn_reclaim{};
     CUfunction fn_count_unbound{};
+    CUfunction fn_compress_linear{};
+    CUfunction fn_materialize_linear{};
+    CUfunction fn_reset_ptes{};
 #else
     cudaStream_t compute_stream{};
     cudaStream_t h2d_stream{};
@@ -381,6 +450,7 @@ struct Runtime::Impl {
     int32_t inject_zone2_countdown = -1;
     int32_t inject_host_countdown = -1;
     int32_t inject_dma_countdown = -1;
+    int32_t inject_disk_countdown = -1;
 
     CheckoutOp* h_checkout_ops[kPipelineDepth] = {nullptr, nullptr, nullptr};
     CheckoutOp* d_checkout_ops[kPipelineDepth] = {nullptr, nullptr, nullptr};
@@ -412,7 +482,11 @@ struct Runtime::Impl {
     // Host memory & Clock-Pro virtualization tables
     uint8_t* h_host_pool_raw = nullptr;
     HostSlabPool host_pool;
+    DiskSlabPool disk_pool;
+    std::vector<uint8_t> h_disk_write_staging;
+    std::deque<uint32_t> host_evict_fifo;
     std::vector<BufferDesc> buffers;
+    std::vector<std::pair<uint32_t, uint32_t>> free_vranges;
     uint32_t next_free_vpage = 0u;
     std::vector<std::unique_ptr<HostPageChunk>> page_dir;
     std::vector<Zone1FrameMeta> zone1_meta;
@@ -427,6 +501,7 @@ struct Runtime::Impl {
     uint32_t cur_submit_batch_id = 1u;
     uint32_t current_epoch = 1u;
     uint32_t host_backed_count = 0u;
+    uint32_t disk_backed_count = 0u;
 
     RuntimeStats stats{};
 
@@ -435,6 +510,20 @@ struct Runtime::Impl {
         if (inject_dma_countdown == 0) return true;
         inject_dma_countdown--;
         return false;
+    }
+
+    bool should_fail_disk() {
+        if (inject_disk_countdown < 0) return false;
+        if (inject_disk_countdown == 0) return true;
+        inject_disk_countdown--;
+        return false;
+    }
+
+    void push_host_evict_queue(uint32_t vp, HostPageState& hs) {
+        if (!(hs.clock_flags & kClockFlagInHostQueue)) {
+            hs.clock_flags |= kClockFlagInHostQueue;
+            host_evict_fifo.push_back(vp);
+        }
     }
 
     uint64_t alloc_host_slab_checked(uint32_t bursts) {
@@ -572,6 +661,19 @@ struct Runtime::Impl {
         VRAMX_CHECK_DRV(cuMemcpyDtoH(h_dst, reinterpret_cast<CUdeviceptr>(d_src), bytes));
 #else
         VRAMX_CHECK_RT(cudaMemcpy(h_dst, d_src, bytes, cudaMemcpyDeviceToHost));
+#endif
+    }
+
+    void d2d_sync(void* d_dst, const void* d_src, size_t bytes) {
+        if (bytes == 0u) return;
+#ifdef VRAMX_USE_NVRTC
+        VRAMX_CHECK_DRV(cuMemcpyDtoD(
+            reinterpret_cast<CUdeviceptr>(d_dst),
+            reinterpret_cast<CUdeviceptr>(d_src),
+            bytes));
+        VRAMX_CHECK_DRV(cuStreamSynchronize(nullptr));
+#else
+        VRAMX_CHECK_RT(cudaMemcpy(d_dst, d_src, bytes, cudaMemcpyDeviceToDevice));
 #endif
     }
 
@@ -1077,6 +1179,257 @@ struct Runtime::Impl {
         }
     }
 
+    VramxStatus spill_cold_host_to_disk(uint64_t target_freed_bytes) {
+        if (!disk_pool.is_open() || host_backed_count == 0u) return VramxStatus::OK;
+
+        const uint64_t goal = std::max<uint64_t>(4ULL << 20, target_freed_bytes);
+        uint64_t freed_so_far = 0ull;
+
+        while (freed_so_far < goal && host_backed_count > 0u) {
+            constexpr uint64_t kMaxBatchBytes = 8ULL << 20;
+            uint64_t batch_limit = std::min<uint64_t>(kMaxBatchBytes, std::max<uint64_t>(4ULL << 20, goal - freed_so_far));
+
+            struct DiskStageEntry {
+                uint32_t vp;
+                uint64_t old_host_slab;
+                uint16_t bursts;
+                uint8_t codec;
+                uint32_t bytes;
+                uint64_t new_disk_slab;
+            };
+            std::vector<DiskStageEntry> selected;
+            std::vector<uint32_t> skipped_requeue;
+            uint64_t batch_bytes = 0ull;
+            uint32_t batch_bursts = 0u;
+
+            size_t scan_budget = host_evict_fifo.size();
+            while (scan_budget > 0u && !host_evict_fifo.empty() && batch_bytes < batch_limit) {
+                scan_budget--;
+                uint32_t vp = host_evict_fifo.front();
+                host_evict_fifo.pop_front();
+                HostPageState& hs = get_page_state(vp);
+                hs.clock_flags &= ~kClockFlagInHostQueue;
+
+                if (hs.residency != RES_HOST_BACKED || hs.quantized_bursts == 0u) {
+                    continue;
+                }
+                if (hs.pinned_window > 0u || (hs.clock_flags & (kClockFlagEvicting | kClockFlagInFlight))) {
+                    skipped_requeue.push_back(vp);
+                    continue;
+                }
+
+                uint32_t pbytes = static_cast<uint32_t>(hs.quantized_bursts) * VRAMX_BURST_BYTES;
+                if (!selected.empty() && batch_bytes + pbytes > kMaxBatchBytes) {
+                    push_host_evict_queue(vp, hs);
+                    break;
+                }
+                selected.push_back(DiskStageEntry{
+                    vp, hs.host_slab_idx_32B, hs.quantized_bursts, hs.codec, pbytes, 0ull
+                });
+                batch_bytes += pbytes;
+                batch_bursts += hs.quantized_bursts;
+            }
+
+            for (uint32_t svp : skipped_requeue) {
+                HostPageState& hs = get_page_state(svp);
+                if (hs.residency == RES_HOST_BACKED) push_host_evict_queue(svp, hs);
+            }
+            if (selected.empty()) break;
+
+            if (should_fail_disk()) {
+                for (const DiskStageEntry& se : selected) {
+                    push_host_evict_queue(se.vp, get_page_state(se.vp));
+                }
+                stats.pte_rollbacks += selected.size();
+                stats.last_status = VramxStatus::ERR_DISK_IO;
+                return VramxStatus::ERR_DISK_IO;
+            }
+
+            // Try single contiguous bump run first for 1 sequential syscall; else free-list slabs.
+            uint64_t run_start = disk_pool.alloc_contiguous_run(batch_bursts);
+            bool used_contig = (run_start != UINT64_MAX);
+            bool io_ok = false;
+
+            if (used_contig) {
+                if (h_disk_write_staging.size() < batch_bytes) {
+                    h_disk_write_staging.resize(batch_bytes);
+                }
+                uint32_t cur_burst_off = 0u;
+                for (DiskStageEntry& se : selected) {
+                    se.new_disk_slab = run_start + cur_burst_off;
+                    std::memcpy(
+                        h_disk_write_staging.data() + (static_cast<size_t>(cur_burst_off) << VRAMX_BURST_SHIFT),
+                        host_pool.ptr_from_idx(se.old_host_slab),
+                        se.bytes);
+                    cur_burst_off += se.bursts;
+                }
+                std::vector<DiskIoOp> wops{
+                    DiskIoOp{run_start << VRAMX_BURST_SHIFT, h_disk_write_staging.data(), static_cast<uint32_t>(batch_bytes)}
+                };
+                io_ok = disk_pool.write_batch(std::move(wops), stats.disk_write_bytes, stats.disk_write_ops);
+            } else {
+                std::vector<DiskIoOp> wops;
+                wops.reserve(selected.size());
+                bool alloc_ok = true;
+                for (size_t idx = 0u; idx < selected.size(); ++idx) {
+                    uint64_t ds = disk_pool.alloc_disk_slab(selected[idx].bursts);
+                    if (ds == UINT64_MAX) {
+                        for (size_t k = 0u; k < idx; ++k) {
+                            disk_pool.free_disk_slab(selected[k].new_disk_slab, selected[k].bursts);
+                        }
+                        alloc_ok = false;
+                        break;
+                    }
+                    selected[idx].new_disk_slab = ds;
+                    wops.push_back(DiskIoOp{
+                        ds << VRAMX_BURST_SHIFT,
+                        host_pool.ptr_from_idx(selected[idx].old_host_slab),
+                        selected[idx].bytes
+                    });
+                }
+                if (alloc_ok) {
+                    io_ok = disk_pool.write_batch(std::move(wops), stats.disk_write_bytes, stats.disk_write_ops);
+                }
+            }
+
+            if (!io_ok) {
+                if (used_contig) {
+                    for (const DiskStageEntry& se : selected) {
+                        disk_pool.free_disk_slab(se.new_disk_slab, se.bursts);
+                    }
+                } else if (selected[0].new_disk_slab != 0ull) {
+                    for (const DiskStageEntry& se : selected) {
+                        if (se.new_disk_slab != UINT64_MAX) {
+                            disk_pool.free_disk_slab(se.new_disk_slab, se.bursts);
+                        }
+                    }
+                }
+                for (const DiskStageEntry& se : selected) {
+                    push_host_evict_queue(se.vp, get_page_state(se.vp));
+                }
+                stats.pte_rollbacks += selected.size();
+                stats.last_status = VramxStatus::ERR_DISK_IO;
+                return VramxStatus::ERR_DISK_IO;
+            }
+
+            // Ensure prior d2h_stream commits finished before flipping device PTEs to RES_DISK_BACKED
+            sync_d2h();
+            std::vector<PteRestoreOp> pte_ops;
+            pte_ops.reserve(selected.size());
+            for (const DiskStageEntry& se : selected) {
+                HostPageState& hs = get_page_state(se.vp);
+                host_pool.free_host_slab(se.old_host_slab, se.bursts);
+                hs.host_slab_idx_32B = 0ull;
+                hs.disk_slab_idx_32B = se.new_disk_slab;
+                hs.residency = RES_DISK_BACKED;
+                if (host_backed_count > 0u) host_backed_count--;
+                disk_backed_count++;
+                pte_ops.push_back(PteRestoreOp{
+                    se.vp,
+                    VramxPTE::make_disk_backed(
+                        se.new_disk_slab, se.bursts, static_cast<VramxCodec>(se.codec), false)
+                });
+            }
+            stats.peak_disk_used_bytes = std::max(stats.peak_disk_used_bytes, disk_pool.peak_used_bytes());
+            launch_restore_ptes(pte_ops, current_epoch);
+            freed_so_far += batch_bytes;
+        }
+        return VramxStatus::OK;
+    }
+
+    VramxStatus prefetch_disk_pages_to_host(const std::vector<uint32_t>& disk_vpages) {
+        if (disk_vpages.empty()) return VramxStatus::OK;
+        if (!disk_pool.is_open()) return VramxStatus::ERR_DISK_IO;
+
+        uint64_t needed_host_bytes = 0ull;
+        for (uint32_t vp : disk_vpages) {
+            const HostPageState* hs = find_page_state(vp);
+            if (hs != nullptr && hs->residency == RES_DISK_BACKED) {
+                needed_host_bytes += static_cast<uint64_t>(hs->quantized_bursts) * VRAMX_BURST_BYTES;
+            }
+        }
+        if (needed_host_bytes == 0ull) return VramxStatus::OK;
+
+        if (host_pool.capacity_bytes() > 0ull &&
+            (host_pool.used_bytes() + needed_host_bytes) * 100ull >= host_pool.capacity_bytes() * 85ull) {
+            VramxStatus sp = spill_cold_host_to_disk(
+                std::max<uint64_t>(4ULL << 20, needed_host_bytes + host_pool.capacity_bytes() / 10ull));
+            if (sp == VramxStatus::ERR_DISK_IO) {
+                stats.pte_rollbacks += disk_vpages.size();
+                stats.last_status = sp;
+                return sp;
+            }
+        }
+
+        if (should_fail_disk()) {
+            stats.pte_rollbacks += disk_vpages.size();
+            stats.last_status = VramxStatus::ERR_DISK_IO;
+            return VramxStatus::ERR_DISK_IO;
+        }
+
+        struct StagedDiskRead {
+            uint32_t vp;
+            uint64_t h_slab;
+            uint64_t d_slab;
+            uint16_t bursts;
+            uint8_t codec;
+        };
+        std::vector<StagedDiskRead> staged;
+        std::vector<DiskIoOp> rops;
+        staged.reserve(disk_vpages.size());
+        rops.reserve(disk_vpages.size());
+
+        for (uint32_t vp : disk_vpages) {
+            const HostPageState* hs = find_page_state(vp);
+            if (hs == nullptr || hs->residency != RES_DISK_BACKED || hs->quantized_bursts == 0u) continue;
+            uint64_t h_slab = alloc_host_slab_checked(hs->quantized_bursts);
+            while (h_slab == UINT64_MAX && host_backed_count > 0u) {
+                uint64_t prev_used = host_pool.used_bytes();
+                VramxStatus sp = spill_cold_host_to_disk(std::max<uint64_t>(8ULL << 20, needed_host_bytes));
+                if (sp == VramxStatus::ERR_DISK_IO) {
+                    for (const StagedDiskRead& sr : staged) host_pool.free_host_slab(sr.h_slab, sr.bursts);
+                    stats.pte_rollbacks += disk_vpages.size();
+                    stats.last_status = sp;
+                    return sp;
+                }
+                h_slab = alloc_host_slab_checked(hs->quantized_bursts);
+                if (host_pool.used_bytes() >= prev_used) break;
+            }
+            if (h_slab == UINT64_MAX) {
+                for (const StagedDiskRead& sr : staged) host_pool.free_host_slab(sr.h_slab, sr.bursts);
+                stats.pte_rollbacks += disk_vpages.size();
+                stats.last_status = VramxStatus::ERR_OOM_HOST;
+                return VramxStatus::ERR_OOM_HOST;
+            }
+            uint32_t len = static_cast<uint32_t>(hs->quantized_bursts) * VRAMX_BURST_BYTES;
+            staged.push_back(StagedDiskRead{
+                vp, h_slab, hs->disk_slab_idx_32B, hs->quantized_bursts, hs->codec
+            });
+            rops.push_back(DiskIoOp{hs->disk_slab_idx_32B << VRAMX_BURST_SHIFT, host_pool.ptr_from_idx(h_slab), len});
+        }
+
+        if (!disk_pool.read_coalesced_scatter(std::move(rops), stats.disk_read_bytes, stats.disk_read_ops)) {
+            for (const StagedDiskRead& sr : staged) {
+                host_pool.free_host_slab(sr.h_slab, sr.bursts);
+            }
+            stats.pte_rollbacks += staged.size();
+            stats.last_status = VramxStatus::ERR_DISK_IO;
+            return VramxStatus::ERR_DISK_IO;
+        }
+
+        for (const StagedDiskRead& sr : staged) {
+            HostPageState& hs = get_page_state(sr.vp);
+            disk_pool.free_disk_slab(sr.d_slab, sr.bursts);
+            if (disk_backed_count > 0u) disk_backed_count--;
+            hs.disk_slab_idx_32B = 0ull;
+            hs.host_slab_idx_32B = sr.h_slab;
+            hs.residency = RES_HOST_BACKED;
+            host_backed_count++;
+            push_host_evict_queue(sr.vp, hs);
+        }
+        return VramxStatus::OK;
+    }
+
     uint32_t finish_evict_slot(uint32_t slot) {
         PendingEvictBatch& pb = pending_evicts[slot];
         if (!pb.active) return 0u;
@@ -1128,6 +1481,26 @@ struct Runtime::Impl {
         std::vector<uint32_t> zero_vpages;
         std::vector<uint32_t> overflow_requeue;
 
+        // Pre-compute needed HostSlabPool bytes and proactively spill >85% cold host slabs to NVMe
+        if (disk_pool.is_open() && host_pool.capacity_bytes() > 0ull) {
+            uint64_t planned_host_bytes = 0ull;
+            for (uint32_t i = 0u; i < n_cands; ++i) {
+                const EvictMeta& em = h_evict_meta[slot][i];
+                if (em.quantized_bursts > 0u &&
+                    em.staging_byte_offset + em.quantized_bursts * VRAMX_BURST_BYTES <= bulk_bytes) {
+                    planned_host_bytes += static_cast<uint64_t>(em.quantized_bursts) * VRAMX_BURST_BYTES;
+                }
+            }
+            if (planned_host_bytes > 0ull &&
+                (host_pool.used_bytes() + planned_host_bytes) * 100ull >= host_pool.capacity_bytes() * 85ull) {
+                VramxStatus sp = spill_cold_host_to_disk(
+                    std::max<uint64_t>(4ULL << 20, planned_host_bytes + (host_pool.capacity_bytes() / 10ull)));
+                if (sp == VramxStatus::ERR_DISK_IO) {
+                    return rollback_evict_candidates(VramxStatus::ERR_DISK_IO);
+                }
+            }
+        }
+
         // Phase 1 (Transactional): allocate all host slabs BEFORE mutating any HostPageState or GPU PTEs
         for (uint32_t i = 0u; i < n_cands; ++i) {
             const EvictMeta& em = h_evict_meta[slot][i];
@@ -1144,6 +1517,18 @@ struct Runtime::Impl {
                 continue;
             }
             uint64_t h_slab = alloc_host_slab_checked(em.quantized_bursts);
+            while (h_slab == UINT64_MAX && disk_pool.is_open() && host_backed_count > 0u) {
+                uint64_t prev_used = host_pool.used_bytes();
+                VramxStatus sp = spill_cold_host_to_disk(8ULL << 20);
+                if (sp == VramxStatus::ERR_DISK_IO) {
+                    for (const StagedEvictCommit& sc : staged_commits) {
+                        host_pool.free_host_slab(sc.h_slab, sc.bursts);
+                    }
+                    return rollback_evict_candidates(VramxStatus::ERR_DISK_IO);
+                }
+                h_slab = alloc_host_slab_checked(em.quantized_bursts);
+                if (host_pool.used_bytes() >= prev_used) break;
+            }
             if (h_slab == UINT64_MAX) {
                 // Roll back ALL host slabs claimed in this eviction batch so Zone 2 stays 100% resident
                 for (const StagedEvictCommit& sc : staged_commits) {
@@ -1198,6 +1583,8 @@ struct Runtime::Impl {
             hs.codec = sc.codec;
             hs.quantized_bursts = sc.bursts;
             hs.host_slab_idx_32B = sc.h_slab;
+            hs.disk_slab_idx_32B = 0ull;
+            push_host_evict_queue(sc.vp, hs);
             record_ghost_eviction(sc.vp, hs);
             host_backed_count++;
         }
@@ -1374,12 +1761,14 @@ struct Runtime::Impl {
         }
 
         for (int attempt = 0; attempt < 64; ++attempt) {
-            uint32_t evicted = evict_cold_batch(cfg.max_staging_pages);
+            VramxStatus ev_st = VramxStatus::OK;
+            uint32_t evicted = evict_cold_batch(cfg.max_staging_pages, &ev_st);
             if (evicted > 0u) {
                 uint32_t free_ss = query_free_superslabs_now();
                 if (free_ss >= target) break;
                 continue;
             }
+            if (ev_st != VramxStatus::OK) break;
             if (active_compute_slot >= 0) {
                 reclaim_deferred_epoch(current_epoch, active_compute_slot);
                 active_compute_slot = -1;
@@ -1806,6 +2195,14 @@ struct Runtime::Impl {
             h_host_pool_raw = static_cast<uint8_t*>(host_pinned_alloc(cfg.host_pool_bytes));
             host_pool.init(h_host_pool_raw, cfg.host_pool_bytes);
         }
+        if (cfg.disk_pool_bytes > 0ull && !cfg.disk_pool_path.empty()) {
+            if (!disk_pool.open(cfg.disk_pool_path, cfg.disk_pool_bytes)) {
+                std::fprintf(stderr, "[vramx] Failed to open DiskSlabPool at %s\n",
+                             cfg.disk_pool_path.c_str());
+                stats.last_status = VramxStatus::ERR_DISK_IO;
+            }
+            stats.io_uring_active = disk_pool.io_uring_active();
+        }
 
         uint32_t num_chunks = (cfg.max_virtual_pages + kPageChunkSize - 1u) / kPageChunkSize;
         page_dir.resize(num_chunks);
@@ -1972,6 +2369,12 @@ struct Runtime::Impl {
             return false;
         }
         std::vector<uint32_t> host_vpages;
+        VramxStatus prev_slot_st = settle_prefetch_slot(slot);
+        if (prev_slot_st != VramxStatus::OK) {
+            prefetch_slot_status[slot] = prev_slot_st;
+            stats.last_status = prev_slot_st;
+            return false;
+        }
         bool need_settle_evicts = false;
         for (const ExtentSpan& ex : batch.unique_extents) {
             if (ex.mode == ACCESS_WRITE_DISCARD || ex.mode == ACCESS_WRITE_ZONE2_DIRECT) continue;
@@ -1986,6 +2389,26 @@ struct Runtime::Impl {
         }
         if (need_settle_evicts) {
             settle_all_pending_evicts();
+        }
+
+        std::vector<uint32_t> disk_vpages;
+        for (const ExtentSpan& ex : batch.unique_extents) {
+            if (ex.mode == ACCESS_WRITE_DISCARD || ex.mode == ACCESS_WRITE_ZONE2_DIRECT) continue;
+            for (uint32_t i = 0u; i < ex.count; ++i) {
+                uint32_t vp = ex.start_vpage + i;
+                const HostPageState* hs = find_page_state(vp);
+                if (hs != nullptr && hs->residency == RES_DISK_BACKED) {
+                    disk_vpages.push_back(vp);
+                }
+            }
+        }
+        if (!disk_vpages.empty()) {
+            VramxStatus dst = prefetch_disk_pages_to_host(disk_vpages);
+            if (dst != VramxStatus::OK) {
+                prefetch_slot_status[slot] = dst;
+                stats.last_status = dst;
+                return false;
+            }
         }
 
         for (const ExtentSpan& ex : batch.unique_extents) {
@@ -2039,12 +2462,14 @@ struct Runtime::Impl {
             }
             hs.residency = RES_HOST_BACKED;
             hs.host_slab_idx_32B = e.host_slab_idx_32B;
+            hs.disk_slab_idx_32B = 0ull;
             hs.quantized_bursts = e.bursts;
             hs.codec = e.codec;
             hs.last_batch_id = e.prior_last_batch_id;
             hs.last_touch_seq = e.prior_last_touch_seq;
             hs.access_freq = e.prior_access_freq;
-            hs.clock_flags = static_cast<uint8_t>(e.prior_clock_flags & ~(kClockFlagInClock | kClockFlagInFlight));
+            hs.clock_flags = static_cast<uint8_t>(e.prior_clock_flags & ~(kClockFlagInClock | kClockFlagInFlight | kClockFlagInHostQueue));
+            push_host_evict_queue(e.vp, hs);
             host_backed_count++;
         }
         launch_restore_ptes(rb_ops, current_epoch);
@@ -2285,7 +2710,7 @@ struct Runtime::Impl {
                     if (hs != nullptr && (hs->clock_flags & kClockFlagEvicting)) {
                         settle_all_pending_evicts();
                     }
-                    if (hs != nullptr && hs->residency == RES_HOST_BACKED) {
+                    if (hs != nullptr && (hs->residency == RES_HOST_BACKED || hs->residency == RES_DISK_BACKED)) {
                         stats.pte_state_conflicts++;
                         return rollback_checkout_tx(VramxStatus::ERR_PTE_STATE_CONFLICT);
                     }
@@ -2302,7 +2727,8 @@ struct Runtime::Impl {
                 if (hs.clock_flags & kClockFlagEvicting) {
                     settle_all_pending_evicts();
                 }
-                if (ex.mode != ACCESS_WRITE_DISCARD && hs.residency == RES_HOST_BACKED) {
+                if (ex.mode != ACCESS_WRITE_DISCARD &&
+                    (hs.residency == RES_HOST_BACKED || hs.residency == RES_DISK_BACKED)) {
                     stats.pte_state_conflicts++;
                     return rollback_checkout_tx(VramxStatus::ERR_PTE_STATE_CONFLICT);
                 }
@@ -2338,6 +2764,11 @@ struct Runtime::Impl {
                         hs.host_slab_idx_32B = 0ull;
                         hs.clock_flags &= ~kClockFlagInGhost;
                         if (host_backed_count > 0u) host_backed_count--;
+                    } else if (hs.residency == RES_DISK_BACKED) {
+                        disk_pool.free_disk_slab(hs.disk_slab_idx_32B, hs.quantized_bursts);
+                        hs.disk_slab_idx_32B = 0ull;
+                        hs.clock_flags &= ~kClockFlagInGhost;
+                        if (disk_backed_count > 0u) disk_backed_count--;
                     }
                 } else if (hs.residency == RES_ZERO_ELIDED) {
                     c_mode = CHECKOUT_ZERO;
@@ -2460,6 +2891,13 @@ struct Runtime::Impl {
                     hs.quantized_bursts = 0u;
                     hs.clock_flags &= ~kClockFlagInGhost;
                     if (host_backed_count > 0u) host_backed_count--;
+                    hs.residency = RES_ZERO_ELIDED;
+                } else if (hs.residency == RES_DISK_BACKED) {
+                    disk_pool.free_disk_slab(hs.disk_slab_idx_32B, hs.quantized_bursts);
+                    hs.disk_slab_idx_32B = 0ull;
+                    hs.quantized_bursts = 0u;
+                    hs.clock_flags &= ~kClockFlagInGhost;
+                    if (disk_backed_count > 0u) disk_backed_count--;
                     hs.residency = RES_ZERO_ELIDED;
                 }
                 hs.clock_flags |= kClockFlagInFlight;
@@ -2670,6 +3108,7 @@ void Runtime::init(const RuntimeConfig& cfg) {
     impl_->cur_submit_batch_id = 1u;
     impl_->current_epoch = 1u;
     impl_->host_backed_count = 0u;
+    impl_->disk_backed_count = 0u;
     impl_->hot_in_clock_count = 0u;
     impl_->next_evict_slot = 0u;
     impl_->total_native_bytes = 0ull;
@@ -2679,13 +3118,28 @@ void Runtime::init(const RuntimeConfig& cfg) {
     impl_->inject_zone2_countdown = -1;
     impl_->inject_host_countdown = -1;
     impl_->inject_dma_countdown = -1;
+    impl_->inject_disk_countdown = -1;
 
 #ifdef VRAMX_USE_NVRTC
     dlopen("/usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libnvrtc-builtins.so.13.0",
            RTLD_NOW | RTLD_GLOBAL);
     VRAMX_CHECK_DRV(cuInit(0));
     VRAMX_CHECK_DRV(cuDeviceGet(&impl_->dev, eff_caps.device_id));
-    VRAMX_CHECK_DRV(cuCtxCreate(&impl_->ctx, nullptr, 0, impl_->dev));
+    if (impl_->cfg.use_primary_context) {
+        impl_->owns_ctx = false;
+        impl_->pushed_primary_ctx = false;
+        VRAMX_CHECK_DRV(cuDevicePrimaryCtxRetain(&impl_->ctx, impl_->dev));
+        CUcontext cur_ctx = nullptr;
+        cuCtxGetCurrent(&cur_ctx);
+        if (cur_ctx != impl_->ctx) {
+            VRAMX_CHECK_DRV(cuCtxPushCurrent(impl_->ctx));
+            impl_->pushed_primary_ctx = true;
+        }
+    } else {
+        impl_->owns_ctx = true;
+        impl_->pushed_primary_ctx = false;
+        VRAMX_CHECK_DRV(cuCtxCreate(&impl_->ctx, nullptr, 0, impl_->dev));
+    }
     VRAMX_CHECK_DRV(cuStreamCreate(&impl_->compute_stream, CU_STREAM_NON_BLOCKING));
     VRAMX_CHECK_DRV(cuStreamCreate(&impl_->h2d_stream, CU_STREAM_NON_BLOCKING));
     VRAMX_CHECK_DRV(cuStreamCreate(&impl_->d2h_stream, CU_STREAM_NON_BLOCKING));
@@ -2754,6 +3208,9 @@ void Runtime::init(const RuntimeConfig& cfg) {
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_restore, impl_->rt_mod, "vramx_restore_ptes_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_reclaim, impl_->rt_mod, "vramx_reclaim_epoch_kernel"));
     VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_count_unbound, impl_->rt_mod, "vramx_count_unbound_kernel"));
+    VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_compress_linear, impl_->rt_mod, "vramx_compress_linear_pages_kernel"));
+    VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_materialize_linear, impl_->rt_mod, "vramx_materialize_linear_pages_kernel"));
+    VRAMX_CHECK_DRV(cuModuleGetFunction(&impl_->fn_reset_ptes, impl_->rt_mod, "vramx_reset_buffer_ptes_kernel"));
 #else
     VRAMX_CHECK_RT(cudaSetDevice(eff_caps.device_id));
     VRAMX_CHECK_RT(cudaStreamCreateWithFlags(&impl_->compute_stream, cudaStreamNonBlocking));
@@ -2796,7 +3253,17 @@ void Runtime::shutdown() {
             bd.native_ptr = nullptr;
             bd.native_bytes = 0ull;
         }
+        for (void* mp : bd.materialized_ptrs) {
+            if (mp != nullptr) impl_->dev_free(mp);
+        }
+        bd.materialized_ptrs.clear();
     }
+    impl_->disk_pool.close();
+    impl_->h_disk_write_staging.clear();
+    impl_->host_evict_fifo.clear();
+    impl_->free_vranges.clear();
+    impl_->disk_backed_count = 0u;
+    impl_->host_backed_count = 0u;
     impl_->total_native_bytes = 0ull;
     impl_->native_budget_bytes = 0ull;
 
@@ -2875,7 +3342,23 @@ void Runtime::shutdown() {
     if (impl_->h2d_stream) { cuStreamDestroy(impl_->h2d_stream); impl_->h2d_stream = nullptr; }
     if (impl_->d2h_stream) { cuStreamDestroy(impl_->d2h_stream); impl_->d2h_stream = nullptr; }
     if (impl_->rt_mod) { cuModuleUnload(impl_->rt_mod); impl_->rt_mod = nullptr; }
-    if (impl_->ctx) { cuCtxDestroy(impl_->ctx); impl_->ctx = nullptr; }
+    if (impl_->ctx) {
+        if (impl_->owns_ctx) {
+            cuCtxDestroy(impl_->ctx);
+        } else {
+            if (impl_->pushed_primary_ctx) {
+                CUcontext cur_ctx = nullptr;
+                cuCtxGetCurrent(&cur_ctx);
+                if (cur_ctx == impl_->ctx) {
+                    CUcontext popped = nullptr;
+                    cuCtxPopCurrent(&popped);
+                }
+                impl_->pushed_primary_ctx = false;
+            }
+            cuDevicePrimaryCtxRelease(impl_->dev);
+        }
+        impl_->ctx = nullptr;
+    }
 #else
     for (uint32_t s = 0u; s < kPipelineDepth; ++s) {
         if (impl_->h2d_done[s]) { cudaEventDestroy(impl_->h2d_done[s]); impl_->h2d_done[s] = nullptr; }
@@ -2898,14 +3381,35 @@ uint32_t Runtime::alloc_virtual_range(
         void** out_native_ptr) {
     assert(impl_->initialized);
     if (out_native_ptr != nullptr) *out_native_ptr = nullptr;
-    if (impl_->next_free_vpage + num_pages > impl_->cfg.max_virtual_pages) {
-        std::fprintf(stderr, "[vramx] Virtual address space exhausted (%u + %u > %u)\n",
-                     impl_->next_free_vpage, num_pages, impl_->cfg.max_virtual_pages);
-        std::exit(1);
+
+    uint32_t found_vpage = UINT32_MAX;
+    if (num_pages > 0u) {
+        for (size_t i = 0u; i < impl_->free_vranges.size(); ++i) {
+            if (impl_->free_vranges[i].second >= num_pages) {
+                found_vpage = impl_->free_vranges[i].first;
+                if (impl_->free_vranges[i].second == num_pages) {
+                    impl_->free_vranges.erase(impl_->free_vranges.begin() + static_cast<ptrdiff_t>(i));
+                } else {
+                    impl_->free_vranges[i].first += num_pages;
+                    impl_->free_vranges[i].second -= num_pages;
+                }
+                break;
+            }
+        }
     }
+    if (found_vpage != UINT32_MAX) {
+        out_base_vpage = found_vpage;
+    } else {
+        if (impl_->next_free_vpage + num_pages > impl_->cfg.max_virtual_pages) {
+            std::fprintf(stderr, "[vramx] Virtual address space exhausted (%u + %u > %u)\n",
+                         impl_->next_free_vpage, num_pages, impl_->cfg.max_virtual_pages);
+            std::exit(1);
+        }
+        out_base_vpage = impl_->next_free_vpage;
+        impl_->next_free_vpage += num_pages;
+    }
+
     uint32_t id = static_cast<uint32_t>(impl_->buffers.size());
-    out_base_vpage = impl_->next_free_vpage;
-    impl_->next_free_vpage += num_pages;
 
     void* nat_ptr = nullptr;
     size_t req_bytes = static_cast<size_t>(num_pages) * VRAMX_PAGE_BYTES;
@@ -2931,12 +3435,522 @@ uint32_t Runtime::alloc_virtual_range(
     }
 
     bool non_auto = (hint != CompressionHint::AUTO);
-    impl_->buffers.push_back(BufferDesc{
-        out_base_vpage, num_pages, domain, hint, extent_hint, nat_ptr,
-        (nat_ptr != nullptr) ? req_bytes : 0ull, 0u, 0u, false, non_auto, non_auto, 0ull, 0ull
-    });
+    BufferDesc bd{};
+    bd.base_vpage = out_base_vpage;
+    bd.num_pages = num_pages;
+    bd.domain = domain;
+    bd.hint = hint;
+    bd.extent_hint = extent_hint;
+    bd.native_ptr = nat_ptr;
+    bd.native_bytes = (nat_ptr != nullptr) ? req_bytes : 0ull;
+    bd.byte_size = req_bytes;
+    bd.freed = false;
+    bd.probe_small_done = non_auto;
+    bd.probe_done = non_auto;
+    impl_->buffers.push_back(std::move(bd));
     if (out_native_ptr != nullptr) *out_native_ptr = nat_ptr;
     return id;
+}
+
+uint32_t Runtime::alloc_raw_buffer(
+        size_t bytes,
+        BdiDomain domain,
+        CompressionHint hint,
+        ExtentHint extent_hint) {
+    assert(impl_->initialized);
+    uint32_t num_pages = static_cast<uint32_t>((bytes + VRAMX_PAGE_BYTES - 1ull) / VRAMX_PAGE_BYTES);
+    if (num_pages == 0u && bytes > 0ull) num_pages = 1u;
+    uint32_t base_vp = 0u;
+    uint32_t id = alloc_virtual_range(num_pages, domain, hint, extent_hint, base_vp, nullptr);
+    impl_->buffers[id].byte_size = bytes;
+    return id;
+}
+
+void Runtime::free_buffer(uint32_t buffer_id) {
+    if (!impl_ || !impl_->initialized || buffer_id >= impl_->buffers.size()) return;
+    BufferDesc& bd = impl_->buffers[buffer_id];
+    if (bd.freed) return;
+    synchronize();
+
+    if (bd.native_ptr != nullptr) {
+        impl_->dev_free(bd.native_ptr);
+        if (impl_->total_native_bytes >= bd.native_bytes) {
+            impl_->total_native_bytes -= bd.native_bytes;
+        } else {
+            impl_->total_native_bytes = 0ull;
+        }
+        impl_->stats.native_direct_bytes = impl_->total_native_bytes;
+        bd.native_ptr = nullptr;
+        bd.native_bytes = 0ull;
+    }
+    for (void* mp : bd.materialized_ptrs) {
+        if (mp != nullptr) impl_->dev_free(mp);
+    }
+    bd.materialized_ptrs.clear();
+
+    if (impl_->virtual_pools_initialized && bd.num_pages > 0u) {
+        for (uint32_t i = 0u; i < bd.num_pages; ++i) {
+            uint32_t vp = bd.base_vpage + i;
+            HostPageState* hs = impl_->find_mutable_page_state(vp);
+            if (hs == nullptr) continue;
+            if (hs->zone1_frame != UINT32_MAX) {
+                uint32_t f = hs->zone1_frame;
+                impl_->zone1_meta[f].vpage_id = UINT32_MAX;
+                impl_->zone1_meta[f].pin_count = 0u;
+                impl_->zone1_meta[f].dirty = false;
+                impl_->free_zone1_frames.push_back(f);
+                hs->zone1_frame = UINT32_MAX;
+            }
+            if (hs->residency == RES_HOST_BACKED) {
+                impl_->host_pool.free_host_slab(hs->host_slab_idx_32B, hs->quantized_bursts);
+                if (impl_->host_backed_count > 0u) impl_->host_backed_count--;
+            } else if (hs->residency == RES_DISK_BACKED) {
+                impl_->disk_pool.free_disk_slab(hs->disk_slab_idx_32B, hs->quantized_bursts);
+                if (impl_->disk_backed_count > 0u) impl_->disk_backed_count--;
+            }
+            if (hs->clock_flags & kClockFlagInClock) {
+                if ((hs->clock_flags & kClockFlagHot) && impl_->hot_in_clock_count > 0u) {
+                    impl_->hot_in_clock_count--;
+                }
+            }
+            *hs = HostPageState{};
+        }
+
+        uint32_t blocks = (bd.num_pages + 255u) / 256u;
+        uint32_t epoch = impl_->current_epoch++;
+        DeferredFreeQueue* dfq = impl_->d_df_queues[impl_->active_df_idx];
+#ifdef VRAMX_USE_NVRTC
+        void* args[] = {&bd.base_vpage, &bd.num_pages, &impl_->d_pte_table, &dfq, &epoch};
+        VRAMX_CHECK_DRV(cuLaunchKernel(
+            impl_->fn_reset_ptes, blocks, 1, 1, 256, 1, 1, 0, impl_->compute_stream, args, nullptr));
+#else
+        vramx_reset_buffer_ptes_kernel<<<blocks, 256u, 0, impl_->compute_stream>>>(
+            bd.base_vpage, bd.num_pages, impl_->d_pte_table, dfq, epoch);
+#endif
+        impl_->sync_compute();
+        impl_->reclaim_deferred_epoch(epoch, -1);
+    }
+
+    if (bd.num_pages > 0u) {
+        impl_->free_vranges.emplace_back(bd.base_vpage, bd.num_pages);
+        if (impl_->free_vranges.size() > 1u) {
+            std::sort(impl_->free_vranges.begin(), impl_->free_vranges.end());
+            std::vector<std::pair<uint32_t, uint32_t>> merged;
+            merged.reserve(impl_->free_vranges.size());
+            for (const auto& r : impl_->free_vranges) {
+                if (!merged.empty() && merged.back().first + merged.back().second == r.first) {
+                    merged.back().second += r.second;
+                } else {
+                    merged.push_back(r);
+                }
+            }
+            impl_->free_vranges.swap(merged);
+        }
+    }
+    bd.freed = true;
+}
+
+size_t Runtime::buffer_bytes(uint32_t buffer_id) const {
+    if (!impl_ || !impl_->initialized || buffer_id >= impl_->buffers.size()) return 0ull;
+    return impl_->buffers[buffer_id].freed ? 0ull : impl_->buffers[buffer_id].byte_size;
+}
+
+VramxStatus Runtime::upload_buffer(
+        uint32_t buffer_id,
+        const void* src_ptr,
+        size_t bytes,
+        size_t byte_offset,
+        bool src_is_device) {
+    if (!impl_ || !impl_->initialized || buffer_id >= impl_->buffers.size()) {
+        return VramxStatus::ERR_INVALID_ARG;
+    }
+    BufferDesc& bd = impl_->buffers[buffer_id];
+    if (bd.freed || byte_offset + bytes > bd.byte_size) {
+        impl_->stats.last_status = VramxStatus::ERR_INVALID_ARG;
+        return VramxStatus::ERR_INVALID_ARG;
+    }
+    if (bytes == 0ull) {
+        impl_->stats.last_status = VramxStatus::OK;
+        return VramxStatus::OK;
+    }
+    if (src_ptr == nullptr) {
+        impl_->stats.last_status = VramxStatus::ERR_INVALID_ARG;
+        return VramxStatus::ERR_INVALID_ARG;
+    }
+
+    if (!impl_->virtual_pools_initialized && bd.native_ptr != nullptr) {
+        impl_->sync_compute();
+        uint8_t* dst = static_cast<uint8_t*>(bd.native_ptr) + byte_offset;
+        if (src_is_device) {
+            impl_->d2d_sync(dst, src_ptr, bytes);
+        } else {
+            impl_->h2d_sync(dst, src_ptr, bytes);
+        }
+        impl_->stats.last_status = VramxStatus::OK;
+        return VramxStatus::OK;
+    }
+
+    if (!impl_->virtual_pools_initialized) {
+        impl_->demote_native_buffers_to_virtualized();
+    }
+
+    // Handle arbitrary sub-page offsets via aligned read-modify-write on boundary pages.
+    if ((byte_offset % VRAMX_PAGE_BYTES) != 0ull) {
+        uint32_t first_rel_pg = static_cast<uint32_t>(byte_offset / VRAMX_PAGE_BYTES);
+        uint32_t end_rel_pg = static_cast<uint32_t>((byte_offset + bytes + VRAMX_PAGE_BYTES - 1ull) / VRAMX_PAGE_BYTES);
+        size_t span_bytes = static_cast<size_t>(end_rel_pg - first_rel_pg) * VRAMX_PAGE_BYTES;
+        size_t span_off = static_cast<size_t>(first_rel_pg) * VRAMX_PAGE_BYTES;
+        size_t valid_span = std::min(span_bytes, bd.byte_size - span_off);
+        std::vector<uint8_t> h_patch(span_bytes, 0u);
+        VramxStatus d_st = download_buffer(buffer_id, h_patch.data(), valid_span, span_off, false);
+        if (d_st != VramxStatus::OK) return d_st;
+        size_t head_trim = byte_offset - span_off;
+        if (src_is_device) {
+            impl_->d2h_sync(h_patch.data() + head_trim, src_ptr, bytes);
+        } else {
+            std::memcpy(h_patch.data() + head_trim, src_ptr, bytes);
+        }
+        return upload_buffer(buffer_id, h_patch.data(), valid_span, span_off, false);
+    }
+
+    synchronize();
+    uint32_t rel_page_start = static_cast<uint32_t>(byte_offset / VRAMX_PAGE_BYTES);
+    uint32_t total_pages = static_cast<uint32_t>((bytes + VRAMX_PAGE_BYTES - 1ull) / VRAMX_PAGE_BYTES);
+    uint32_t max_chunk = std::min<uint32_t>(
+        1024u, std::min<uint32_t>(impl_->flush_ops_cap, std::max<uint32_t>(64u, impl_->cfg.zone2_superslabs * 16u)));
+    uint8_t* d_stage = nullptr;
+    if (!src_is_device) {
+        d_stage = impl_->dev_alloc<uint8_t>(static_cast<size_t>(max_chunk) * VRAMX_PAGE_BYTES);
+    }
+
+    uint32_t done_pages = 0u;
+    VramxStatus ret_status = VramxStatus::OK;
+    while (done_pages < total_pages) {
+        uint32_t take = std::min(max_chunk, total_pages - done_pages);
+        uint32_t vp0 = bd.base_vpage + rel_page_start + done_pages;
+        size_t chunk_byte_off = static_cast<size_t>(done_pages) * VRAMX_PAGE_BYTES;
+        size_t chunk_valid_bytes = std::min<size_t>(
+            static_cast<size_t>(take) * VRAMX_PAGE_BYTES, bytes - chunk_byte_off);
+
+        for (uint32_t i = 0u; i < take; ++i) {
+            HostPageState& hs = impl_->get_page_state(vp0 + i);
+            if (hs.zone1_frame != UINT32_MAX) {
+                uint32_t f = hs.zone1_frame;
+                impl_->zone1_meta[f].vpage_id = UINT32_MAX;
+                impl_->zone1_meta[f].pin_count = 0u;
+                impl_->zone1_meta[f].dirty = false;
+                impl_->free_zone1_frames.push_back(f);
+                hs.zone1_frame = UINT32_MAX;
+            }
+            if (hs.residency == RES_HOST_BACKED) {
+                impl_->host_pool.free_host_slab(hs.host_slab_idx_32B, hs.quantized_bursts);
+                hs.host_slab_idx_32B = 0ull;
+                if (impl_->host_backed_count > 0u) impl_->host_backed_count--;
+            } else if (hs.residency == RES_DISK_BACKED) {
+                impl_->disk_pool.free_disk_slab(hs.disk_slab_idx_32B, hs.quantized_bursts);
+                hs.disk_slab_idx_32B = 0ull;
+                if (impl_->disk_backed_count > 0u) impl_->disk_backed_count--;
+            }
+            hs.residency = RES_ZERO_ELIDED;
+            hs.quantized_bursts = 0u;
+            hs.clock_flags &= ~kClockFlagInFlight;
+        }
+
+        uint32_t worst_slabs = std::max(8u, (take + 63u) / 64u + 8u);
+        impl_->stats.last_status = VramxStatus::OK;
+        impl_->ensure_zone2_headroom(worst_slabs, -1);
+        if (impl_->stats.last_status == VramxStatus::ERR_DISK_IO ||
+            impl_->stats.last_status == VramxStatus::ERR_OOM_HOST) {
+            ret_status = impl_->stats.last_status;
+            break;
+        }
+
+        const uint8_t* d_in_ptr = nullptr;
+        if (src_is_device) {
+            d_in_ptr = static_cast<const uint8_t*>(src_ptr) + chunk_byte_off;
+        } else {
+            impl_->h2d_sync(d_stage, static_cast<const uint8_t*>(src_ptr) + chunk_byte_off, chunk_valid_bytes);
+            d_in_ptr = d_stage;
+        }
+
+        uint32_t hint_u32 = static_cast<uint32_t>(impl_->effective_hint_for_buffer(bd));
+        uint32_t dom_u32 = static_cast<uint32_t>(bd.domain);
+        uint32_t remaining = take;
+        uint32_t sub_off = 0u;
+        while (remaining > 0u) {
+            uint32_t cur_vp = vp0 + sub_off;
+            const uint8_t* cur_in = d_in_ptr + static_cast<size_t>(sub_off) * VRAMX_PAGE_BYTES;
+            uint64_t cur_valid = (chunk_valid_bytes > static_cast<size_t>(sub_off) * VRAMX_PAGE_BYTES)
+                ? static_cast<uint64_t>(chunk_valid_bytes - static_cast<size_t>(sub_off) * VRAMX_PAGE_BYTES)
+                : 0ull;
+            uint32_t blocks = (remaining + 3u) / 4u;
+            uint32_t epoch = impl_->current_epoch++;
+            DeferredFreeQueue* dfq = impl_->d_df_queues[impl_->active_df_idx];
+            impl_->memset_zero_async(impl_->d_fail_tmp, sizeof(uint32_t), STREAM_COMPUTE);
+#ifdef VRAMX_USE_NVRTC
+            void* args[] = {
+                &cur_vp, &remaining, &cur_in, &cur_valid, &dom_u32, &hint_u32,
+                &epoch, &impl_->d_alloc, &impl_->d_pte_table, &impl_->d_flush_results,
+                &dfq, &impl_->d_fail_tmp
+            };
+            VRAMX_CHECK_DRV(cuLaunchKernel(
+                impl_->fn_compress_linear, blocks, 1, 1, 128, 1, 1, 0, impl_->compute_stream, args, nullptr));
+#else
+            vramx_compress_linear_pages_kernel<<<blocks, 128u, 0, impl_->compute_stream>>>(
+                cur_vp, remaining, cur_in, cur_valid, dom_u32, hint_u32, epoch,
+                impl_->d_alloc, impl_->d_pte_table, impl_->d_flush_results, dfq, impl_->d_fail_tmp);
+#endif
+            impl_->sync_compute();
+            uint32_t h_fail = 0u;
+            impl_->d2h_sync(&h_fail, impl_->d_fail_tmp, sizeof(uint32_t));
+            impl_->d2h_sync(impl_->h_flush_results, impl_->d_flush_results, remaining * sizeof(FlushResult));
+
+            uint32_t batch_id = impl_->cur_submit_batch_id++;
+            uint32_t first_fail_idx = remaining;
+            for (uint32_t i = 0u; i < remaining; ++i) {
+                const FlushResult& fr = impl_->h_flush_results[i];
+                if (fr.alloc_failed != 0u) {
+                    if (first_fail_idx == remaining) first_fail_idx = i;
+                    continue;
+                }
+                HostPageState& hs = impl_->get_page_state(cur_vp + i);
+                hs.domain = static_cast<uint8_t>(dom_u32);
+                hs.residency = static_cast<uint8_t>(fr.residency);
+                hs.codec = static_cast<uint8_t>(fr.codec);
+                hs.quantized_bursts = static_cast<uint16_t>(fr.bursts);
+                if (fr.residency == RES_VRAM_COMPRESSED) {
+                    impl_->touch_clockpro(cur_vp + i, hs, batch_id, true);
+                } else {
+                    if (hs.clock_flags & kClockFlagInClock) {
+                        hs.clock_flags &= ~kClockFlagInClock;
+                        if ((hs.clock_flags & kClockFlagHot) && impl_->hot_in_clock_count > 0u) {
+                            impl_->hot_in_clock_count--;
+                        }
+                    }
+                }
+            }
+            impl_->reclaim_deferred_epoch(epoch, -1);
+
+            if (h_fail == 0u) break;
+
+            // Compress retry on tight Zone 2: evict cold pages cleanly and retry failed tail
+            impl_->ensure_zone2_headroom(std::max(8u, (remaining + 63u) / 64u + 4u), -1);
+            if (first_fail_idx == 0u) {
+                if (impl_->query_free_superslabs_now() == 0u && impl_->host_backed_count == 0u) {
+                    ret_status = (impl_->stats.last_status != VramxStatus::OK)
+                        ? impl_->stats.last_status : VramxStatus::ERR_OOM_VRAM;
+                    break;
+                }
+            }
+            // Retry compact contiguous subset starting at first_fail_idx (non-failed earlier skipped/or handled)
+            // Compact individual failed gaps directly cleanly by advancing sub_off
+            if (first_fail_idx == 0u && remaining > 1u) {
+                // Retry half chunks if huge
+                sub_off += first_fail_idx;
+                remaining -= first_fail_idx;
+            } else if (first_fail_idx > 0u) {
+                sub_off += first_fail_idx;
+                remaining -= first_fail_idx;
+            } else {
+                // Could not make progress
+                ret_status = VramxStatus::ERR_OOM_VRAM;
+                break;
+            }
+        }
+        if (ret_status != VramxStatus::OK) break;
+        done_pages += take;
+    }
+
+    if (d_stage != nullptr) impl_->dev_free(d_stage);
+    impl_->stats.last_status = ret_status;
+    return ret_status;
+}
+
+VramxStatus Runtime::download_buffer(
+        uint32_t buffer_id,
+        void* dst_ptr,
+        size_t bytes,
+        size_t byte_offset,
+        bool dst_is_device) {
+    if (!impl_ || !impl_->initialized || buffer_id >= impl_->buffers.size()) {
+        return VramxStatus::ERR_INVALID_ARG;
+    }
+    BufferDesc& bd = impl_->buffers[buffer_id];
+    if (bd.freed || byte_offset + bytes > bd.byte_size) {
+        impl_->stats.last_status = VramxStatus::ERR_INVALID_ARG;
+        return VramxStatus::ERR_INVALID_ARG;
+    }
+    if (bytes == 0ull) {
+        impl_->stats.last_status = VramxStatus::OK;
+        return VramxStatus::OK;
+    }
+    if (dst_ptr == nullptr) {
+        impl_->stats.last_status = VramxStatus::ERR_INVALID_ARG;
+        return VramxStatus::ERR_INVALID_ARG;
+    }
+
+    if (!impl_->virtual_pools_initialized && bd.native_ptr != nullptr) {
+        impl_->sync_compute();
+        const uint8_t* src = static_cast<const uint8_t*>(bd.native_ptr) + byte_offset;
+        if (dst_is_device) {
+            impl_->d2d_sync(dst_ptr, src, bytes);
+        } else {
+            impl_->d2h_sync(dst_ptr, src, bytes);
+        }
+        impl_->stats.last_status = VramxStatus::OK;
+        return VramxStatus::OK;
+    }
+
+    if (!impl_->virtual_pools_initialized) {
+        impl_->stats.last_status = VramxStatus::OK;
+        return VramxStatus::OK;
+    }
+
+    synchronize();
+    uint32_t first_rel_pg = static_cast<uint32_t>(byte_offset / VRAMX_PAGE_BYTES);
+    uint32_t end_rel_pg = static_cast<uint32_t>((byte_offset + bytes + VRAMX_PAGE_BYTES - 1ull) / VRAMX_PAGE_BYTES);
+    uint32_t total_pages = end_rel_pg - first_rel_pg;
+    uint32_t max_chunk = std::min<uint32_t>(
+        1024u, std::min<uint32_t>(impl_->cfg.max_staging_pages, std::max<uint32_t>(64u, impl_->cfg.zone2_superslabs * 16u)));
+    uint8_t* d_stage = impl_->dev_alloc<uint8_t>(static_cast<size_t>(max_chunk) * VRAMX_PAGE_BYTES);
+
+    size_t dst_cursor = 0ull;
+    uint32_t done_pages = 0u;
+    VramxStatus ret_status = VramxStatus::OK;
+
+    while (done_pages < total_pages) {
+        uint32_t take = std::min(max_chunk, total_pages - done_pages);
+        uint32_t vp0 = bd.base_vpage + first_rel_pg + done_pages;
+
+        // Pin chunk window so internal evictions never evict a page belonging to the active chunk
+        std::vector<uint32_t> disk_vps;
+        for (uint32_t i = 0u; i < take; ++i) {
+            HostPageState& hs = impl_->get_page_state(vp0 + i);
+            hs.pinned_window++;
+            if (hs.residency == RES_DISK_BACKED) {
+                disk_vps.push_back(vp0 + i);
+            }
+        }
+
+        auto unpin_chunk = [&]() {
+            for (uint32_t i = 0u; i < take; ++i) {
+                HostPageState& hs = impl_->get_page_state(vp0 + i);
+                if (hs.pinned_window > 0u) hs.pinned_window--;
+            }
+        };
+
+        if (!disk_vps.empty()) {
+            VramxStatus dst = impl_->prefetch_disk_pages_to_host(disk_vps);
+            if (dst != VramxStatus::OK) {
+                unpin_chunk();
+                ret_status = dst;
+                break;
+            }
+        }
+
+        std::vector<uint32_t> host_vps;
+        for (uint32_t i = 0u; i < take; ++i) {
+            const HostPageState* hs = impl_->find_page_state(vp0 + i);
+            if (hs != nullptr && hs->residency == RES_HOST_BACKED) {
+                host_vps.push_back(vp0 + i);
+            }
+        }
+        if (!host_vps.empty()) {
+            bool ok = impl_->launch_prefetch_vpages(host_vps, 0u, impl_->current_epoch++, -1);
+            VramxStatus pf_st = impl_->settle_prefetch_slot(0u);
+            if (!ok || pf_st != VramxStatus::OK) {
+                unpin_chunk();
+                ret_status = (pf_st != VramxStatus::OK) ? pf_st : impl_->stats.last_status;
+                if (ret_status == VramxStatus::OK) ret_status = VramxStatus::ERR_OOM_VRAM;
+                break;
+            }
+        }
+
+        size_t chunk_global_start = static_cast<size_t>(first_rel_pg + done_pages) * VRAMX_PAGE_BYTES;
+        size_t chunk_global_end = chunk_global_start + static_cast<size_t>(take) * VRAMX_PAGE_BYTES;
+        size_t copy_start = std::max(chunk_global_start, byte_offset);
+        size_t copy_end = std::min(chunk_global_end, byte_offset + bytes);
+        size_t copy_len = copy_end - copy_start;
+        size_t head_trim = copy_start - chunk_global_start;
+        uint64_t valid_bytes = static_cast<uint64_t>(take) * VRAMX_PAGE_BYTES;
+
+        uint32_t blocks = (take + 3u) / 4u;
+        impl_->memset_zero_async(impl_->d_fail_tmp, sizeof(uint32_t), STREAM_COMPUTE);
+#ifdef VRAMX_USE_NVRTC
+        void* args[] = {
+            &vp0, &take, &impl_->d_pte_table, &impl_->d_alloc.zone2_base,
+            &impl_->d_zone1_base, &d_stage, &valid_bytes, &impl_->d_fail_tmp
+        };
+        VRAMX_CHECK_DRV(cuLaunchKernel(
+            impl_->fn_materialize_linear, blocks, 1, 1, 128, 1, 1, 0, impl_->compute_stream, args, nullptr));
+#else
+        vramx_materialize_linear_pages_kernel<<<blocks, 128u, 0, impl_->compute_stream>>>(
+            vp0, take, impl_->d_pte_table, impl_->d_alloc.zone2_base,
+            impl_->d_zone1_base, d_stage, valid_bytes, impl_->d_fail_tmp);
+#endif
+        impl_->sync_compute();
+        uint32_t h_fail = 0u;
+        impl_->d2h_sync(&h_fail, impl_->d_fail_tmp, sizeof(uint32_t));
+        unpin_chunk();
+
+        if (h_fail > 0u) {
+            ret_status = VramxStatus::ERR_PTE_STATE_CONFLICT;
+            break;
+        }
+        if (copy_len > 0ull) {
+            if (dst_is_device) {
+                impl_->d2d_sync(static_cast<uint8_t*>(dst_ptr) + dst_cursor, d_stage + head_trim, copy_len);
+            } else {
+                impl_->d2h_sync(static_cast<uint8_t*>(dst_ptr) + dst_cursor, d_stage + head_trim, copy_len);
+            }
+            dst_cursor += copy_len;
+        }
+        done_pages += take;
+    }
+
+    impl_->dev_free(d_stage);
+    impl_->stats.last_status = ret_status;
+    return ret_status;
+}
+
+void* Runtime::acquire_native_cuda_ptr(uint32_t buffer_id, size_t* out_bytes) {
+    if (!impl_ || !impl_->initialized || buffer_id >= impl_->buffers.size()) return nullptr;
+    BufferDesc& bd = impl_->buffers[buffer_id];
+    if (bd.freed) return nullptr;
+    if (out_bytes != nullptr) *out_bytes = bd.byte_size;
+    if (bd.byte_size == 0ull) return nullptr;
+
+    if (!impl_->virtual_pools_initialized && bd.native_ptr != nullptr) {
+        impl_->sync_compute();
+        return bd.native_ptr;
+    }
+
+    void* mat = impl_->dev_alloc<uint8_t>(bd.byte_size);
+    if (mat == nullptr) return nullptr;
+    VramxStatus st = download_buffer(buffer_id, mat, bd.byte_size, 0ull, true);
+    if (st != VramxStatus::OK) {
+        impl_->dev_free(mat);
+        return nullptr;
+    }
+    bd.materialized_ptrs.push_back(mat);
+    return mat;
+}
+
+void Runtime::release_native_cuda_ptr(uint32_t buffer_id, void* cuda_ptr, bool dirty_writeback) {
+    if (!impl_ || !impl_->initialized || cuda_ptr == nullptr || buffer_id >= impl_->buffers.size()) return;
+    BufferDesc& bd = impl_->buffers[buffer_id];
+    if (bd.freed) return;
+    if (cuda_ptr == bd.native_ptr) {
+        impl_->sync_compute();
+        return;
+    }
+    auto it = std::find(bd.materialized_ptrs.begin(), bd.materialized_ptrs.end(), cuda_ptr);
+    if (it == bd.materialized_ptrs.end()) return;
+    if (dirty_writeback && bd.byte_size > 0ull) {
+        (void)upload_buffer(buffer_id, cuda_ptr, bd.byte_size, 0ull, true);
+    }
+    bd.materialized_ptrs.erase(it);
+    impl_->dev_free(cuda_ptr);
 }
 
 void Runtime::submit(const std::vector<TileTask>& tasks) {
@@ -3198,6 +4212,7 @@ VramxStatus Runtime::try_submit(const std::vector<TileTask>& tasks) {
             batches[k], sk, impl_->current_epoch + static_cast<uint32_t>(k), -1);
         if (impl_->prefetch_slot_status[sk] != VramxStatus::OK) {
             submit_status = impl_->prefetch_slot_status[sk];
+            impl_->prefetch_slot_status[sk] = VramxStatus::OK;
             pin_batch_window(batches[k], -1);
             for (size_t j = 0; j < k; ++j) {
                 uint32_t sj = static_cast<uint32_t>(j % kPipelineDepth);
@@ -3408,10 +4423,15 @@ void Runtime::inject_fail_dma_op(int32_t countdown) {
     impl_->inject_dma_countdown = countdown;
 }
 
+void Runtime::inject_fail_disk_io(int32_t countdown) {
+    impl_->inject_disk_countdown = countdown;
+}
+
 void Runtime::clear_fault_injections() {
     impl_->inject_zone2_countdown = -1;
     impl_->inject_host_countdown = -1;
     impl_->inject_dma_countdown = -1;
+    impl_->inject_disk_countdown = -1;
     impl_->sync_zone2_fault_injection();
 }
 
@@ -3495,6 +4515,9 @@ RuntimeStats Runtime::get_stats() {
     out.free_zone2_superslabs = impl_->query_free_superslabs_now();
     out.host_backed_pages = impl_->host_backed_count;
     out.host_pool_used_bytes = impl_->host_pool.used_bytes();
+    out.disk_backed_pages = impl_->disk_backed_count;
+    out.peak_disk_used_bytes = std::max(out.peak_disk_used_bytes, impl_->disk_pool.peak_used_bytes());
+    out.io_uring_active = impl_->disk_pool.io_uring_active();
     impl_->d2h_sync(&out.alloc_stats, impl_->d_alloc.stats, sizeof(AllocStats));
     DeferredFreeQueue h_q{};
     impl_->d2h_sync(&h_q, impl_->d_df_queues[impl_->active_df_idx], sizeof(DeferredFreeQueue));

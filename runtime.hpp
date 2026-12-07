@@ -23,7 +23,8 @@ enum class VramxStatus : int32_t {
     ERR_CUDA_DRIVER = 4,
     ERR_KERNEL_LAUNCH = 5,
     ERR_DMA_FAILED = 6,
-    ERR_PTE_STATE_CONFLICT = 7
+    ERR_PTE_STATE_CONFLICT = 7,
+    ERR_DISK_IO = 8
 };
 
 inline const char* status_string(VramxStatus st) {
@@ -36,6 +37,7 @@ inline const char* status_string(VramxStatus st) {
         case VramxStatus::ERR_KERNEL_LAUNCH:      return "ERR_KERNEL_LAUNCH";
         case VramxStatus::ERR_DMA_FAILED:         return "ERR_DMA_FAILED";
         case VramxStatus::ERR_PTE_STATE_CONFLICT: return "ERR_PTE_STATE_CONFLICT";
+        case VramxStatus::ERR_DISK_IO:            return "ERR_DISK_IO";
         default:                                  return "UNKNOWN";
     }
 }
@@ -124,6 +126,8 @@ struct RuntimeConfig {
     uint32_t zone2_superslabs = 0u;                       // 0 = Auto (~70% of free VRAM, leaving headroom)
     uint32_t zone1_frames = kAutoZone1Frames;             // kAutoZone1Frames = Auto (~4% free VRAM, clamped [64,512] MiB); 0 = disabled
     uint64_t host_pool_bytes = 1024ull * 1024ull * 1024ull; // 1 GiB pinned compressed host pool
+    uint64_t disk_pool_bytes = 0ull;                      // Tier-4 NVMe DiskSlabPool cap (0 = disabled)
+    std::string disk_pool_path = "/tmp/vramx_nvme_swap.bin"; // Unlinked on Runtime destruction
     uint32_t staging_bytes = 8u * 1024u * 1024u;          // 8 MiB per H2D triple-buffered staging slot
     uint32_t evict_staging_bytes = 8u * 1024u * 1024u;    // 8 MiB per D2H triple-buffered staging slot
     uint32_t max_staging_pages = 2048u;                   // Max pages per bulk H2D/D2H batch
@@ -136,6 +140,7 @@ struct RuntimeConfig {
     int device_id = 0;                                    // Target CUDA device index
     int force_simulated_arch = 0;                         // 0 = live GPU arch; else e.g. 80/86/89/90 for sizing tests
     size_t override_vram_budget_bytes = 0ull;             // 0 = live free VRAM; else simulated VRAM budget
+    bool use_primary_context = false;                     // Retain CUDA primary context for PyTorch/external interop
 };
 
 struct RuntimeStats {
@@ -170,6 +175,13 @@ struct RuntimeStats {
     uint32_t async_engine_count = 0u;
     uint64_t pte_state_conflicts = 0ull;
     uint64_t pte_rollbacks = 0ull;
+    uint64_t disk_write_bytes = 0ull;
+    uint64_t disk_read_bytes = 0ull;
+    uint64_t disk_write_ops = 0ull;
+    uint64_t disk_read_ops = 0ull;
+    uint32_t disk_backed_pages = 0u;
+    uint64_t peak_disk_used_bytes = 0ull;
+    bool io_uring_active = false;
     VramxStatus last_status = VramxStatus::OK;
 };
 
@@ -217,6 +229,29 @@ public:
         return buf;
     }
 
+    // Byte-granularity buffer lifecycle & host/CUDA interop (for libvramx.so C ABI & PyTorch)
+    uint32_t alloc_raw_buffer(
+        size_t bytes,
+        BdiDomain domain = BDI_UNSIGNED_U32,
+        CompressionHint hint = CompressionHint::AUTO,
+        ExtentHint extent_hint = ExtentHint::AUTO);
+    void free_buffer(uint32_t buffer_id);
+    size_t buffer_bytes(uint32_t buffer_id) const;
+    VramxStatus upload_buffer(
+        uint32_t buffer_id,
+        const void* src_ptr,
+        size_t bytes,
+        size_t byte_offset = 0ull,
+        bool src_is_device = false);
+    VramxStatus download_buffer(
+        uint32_t buffer_id,
+        void* dst_ptr,
+        size_t bytes,
+        size_t byte_offset = 0ull,
+        bool dst_is_device = false);
+    void* acquire_native_cuda_ptr(uint32_t buffer_id, size_t* out_bytes = nullptr);
+    void release_native_cuda_ptr(uint32_t buffer_id, void* cuda_ptr, bool dirty_writeback = true);
+
     void set_buffer_compression_hint(uint32_t buffer_id, CompressionHint hint);
     void set_buffer_extent_hint(uint32_t buffer_id, ExtentHint hint);
     void* device_native_ptr(uint32_t buffer_id) const;
@@ -246,6 +281,7 @@ public:
     void inject_fail_after_n_zone2_allocs(int32_t countdown);
     void inject_fail_host_alloc(int32_t countdown);
     void inject_fail_dma_op(int32_t countdown);
+    void inject_fail_disk_io(int32_t countdown);
     void clear_fault_injections();
 
     // Opt-in dynamic shared memory configuration across sm_80/86/89/90

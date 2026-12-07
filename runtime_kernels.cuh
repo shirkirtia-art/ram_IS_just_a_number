@@ -491,4 +491,218 @@ extern "C" __global__ void vramx_count_unbound_kernel(
     }
 }
 
+// 1 warp per page (4 warps / block = 16 KB SMEM): compress contiguous CUDA linear slice into Zone 2
+extern "C" __global__ void vramx_compress_linear_pages_kernel(
+        uint32_t base_vpage,
+        uint32_t page_count,
+        const uint8_t* linear_src,
+        uint64_t total_valid_bytes,
+        uint32_t domain,
+        uint32_t hint,
+        uint32_t epoch,
+        vramx::Zone2SlabAllocator alloc,
+        vramx::VramxPTE* pte_table,
+        vramx::FlushResult* out_results,
+        vramx::DeferredFreeQueue* df_queue,
+        uint32_t* fail_count) {
+    __shared__ uint32_t smem_pages[4][1024];
+    uint32_t warp_in_blk = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t p = blockIdx.x * 4u + warp_in_blk;
+    if (p >= page_count) return;
+
+    uint64_t page_byte_off = static_cast<uint64_t>(p) << vramx::VRAMX_PAGE_SHIFT;
+    uint64_t rem = (total_valid_bytes > page_byte_off) ? (total_valid_bytes - page_byte_off) : 0ull;
+    uint32_t copy_bytes = (rem >= vramx::VRAMX_PAGE_BYTES)
+        ? vramx::VRAMX_PAGE_BYTES
+        : static_cast<uint32_t>(rem);
+
+    const uint8_t* src_pg = linear_src + page_byte_off;
+    uint32_t* dst_words = smem_pages[warp_in_blk];
+
+    if (copy_bytes == vramx::VRAMX_PAGE_BYTES &&
+        (reinterpret_cast<uint64_t>(src_pg) & 15ull) == 0ull) {
+        const uint4* src4 = reinterpret_cast<const uint4*>(src_pg);
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_words);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            dst4[i * 32u + lane] = src4[i * 32u + lane];
+        }
+    } else if (copy_bytes == vramx::VRAMX_PAGE_BYTES &&
+               (reinterpret_cast<uint64_t>(src_pg) & 3ull) == 0ull) {
+        const uint32_t* src32 = reinterpret_cast<const uint32_t*>(src_pg);
+        #pragma unroll
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            dst_words[i * 32u + lane] = src32[i * 32u + lane];
+        }
+    } else {
+        for (uint32_t w = lane; w < 1024u; w += 32u) {
+            uint32_t byte_base = w * 4u;
+            uint32_t val = 0u;
+            if (byte_base + 4u <= copy_bytes &&
+                (reinterpret_cast<uint64_t>(src_pg) & 3ull) == 0ull) {
+                val = reinterpret_cast<const uint32_t*>(src_pg)[w];
+            } else if (byte_base < copy_bytes) {
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    if (byte_base + b < copy_bytes) {
+                        val |= static_cast<uint32_t>(src_pg[byte_base + b]) << (b * 8u);
+                    }
+                }
+            }
+            dst_words[w] = val;
+        }
+    }
+    __syncwarp(0xFFFFFFFFu);
+
+    bool alloc_failed = false;
+    vramx::VramxPTE new_pte = vramx::compress_page_and_alloc(
+        alloc, dst_words, static_cast<vramx::BdiDomain>(domain), false, epoch,
+        &alloc_failed, static_cast<vramx::CompressionHint>(hint));
+
+    if (alloc_failed) {
+        if (lane == 0u) {
+            out_results[p] = vramx::FlushResult{
+                vramx::RES_ZERO_ELIDED, vramx::CODEC_RAW_4KB, 0u, 1u
+            };
+            atomicAdd(fail_count, 1u);
+        }
+        return;
+    }
+
+    if (lane == 0u) {
+        uint32_t vp = base_vpage + p;
+        vramx::VramxPTE old_pte = vramx::atomic_swap_pte(&pte_table[vp], new_pte);
+        if (df_queue != nullptr) {
+            df_queue->push_if_vram_compressed(old_pte, epoch);
+        }
+        out_results[p] = vramx::FlushResult{
+            new_pte.residency(), new_pte.codec(), new_pte.bursts(), 0u
+        };
+    }
+}
+
+// 1 warp per page (4 warps / block = 16 KB SMEM): decompress Zone 2/1/Zero pages to linear GPU buffer
+extern "C" __global__ void vramx_materialize_linear_pages_kernel(
+        uint32_t base_vpage,
+        uint32_t page_count,
+        const vramx::VramxPTE* pte_table,
+        const uint8_t* zone2_base,
+        const uint8_t* zone1_base,
+        uint8_t* linear_dst,
+        uint64_t total_valid_bytes,
+        uint32_t* fail_count) {
+    __shared__ uint32_t smem_pages[4][1024];
+    uint32_t warp_in_blk = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t p = blockIdx.x * 4u + warp_in_blk;
+    if (p >= page_count) return;
+
+    uint32_t vp = base_vpage + p;
+    vramx::VramxPTE pte = pte_table[vp];
+    uint32_t res = pte.residency();
+
+    const uint32_t* src_words = nullptr;
+    bool zero_fill = false;
+    if (res == vramx::RES_ZERO_ELIDED) {
+        zero_fill = true;
+    } else if (res == vramx::RES_ZONE1_ACTIVE) {
+        src_words = reinterpret_cast<const uint32_t*>(pte.zone1_ptr(zone1_base));
+    } else if (res == vramx::RES_VRAM_COMPRESSED) {
+        if (pte.codec() == vramx::CODEC_RAW_4KB) {
+            src_words = reinterpret_cast<const uint32_t*>(pte.zone2_ptr(zone2_base));
+        } else if (pte.codec() == vramx::CODEC_BDI_PACKED) {
+            bool dec_ok = vramx::decompress_bdi_page(
+                smem_pages[warp_in_blk],
+                reinterpret_cast<const uint32_t*>(pte.zone2_ptr(zone2_base)));
+            if (!dec_ok) {
+                if (lane == 0u) atomicAdd(fail_count, 1u);
+                return;
+            }
+            src_words = smem_pages[warp_in_blk];
+        } else {
+            if (lane == 0u) atomicAdd(fail_count, 1u);
+            return;
+        }
+    } else {
+        if (lane == 0u) atomicAdd(fail_count, 1u);
+        return;
+    }
+
+    uint64_t page_byte_off = static_cast<uint64_t>(p) << vramx::VRAMX_PAGE_SHIFT;
+    uint64_t rem = (total_valid_bytes > page_byte_off) ? (total_valid_bytes - page_byte_off) : 0ull;
+    uint32_t copy_bytes = (rem >= vramx::VRAMX_PAGE_BYTES)
+        ? vramx::VRAMX_PAGE_BYTES
+        : static_cast<uint32_t>(rem);
+    uint8_t* dst_pg = linear_dst + page_byte_off;
+
+    if (copy_bytes == vramx::VRAMX_PAGE_BYTES &&
+        (reinterpret_cast<uint64_t>(dst_pg) & 15ull) == 0ull) {
+        uint4* dst4 = reinterpret_cast<uint4*>(dst_pg);
+        if (zero_fill) {
+            uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                dst4[i * 32u + lane] = z4;
+            }
+        } else if ((reinterpret_cast<uint64_t>(src_words) & 15ull) == 0ull) {
+            const uint4* src4 = reinterpret_cast<const uint4*>(src_words);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 8u; ++i) {
+                dst4[i * 32u + lane] = src4[i * 32u + lane];
+            }
+        } else {
+            uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_pg);
+            #pragma unroll
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                dst32[i * 32u + lane] = src_words[i * 32u + lane];
+            }
+        }
+    } else if (copy_bytes == vramx::VRAMX_PAGE_BYTES &&
+               (reinterpret_cast<uint64_t>(dst_pg) & 3ull) == 0ull) {
+        uint32_t* dst32 = reinterpret_cast<uint32_t*>(dst_pg);
+        if (zero_fill) {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                dst32[i * 32u + lane] = 0u;
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                dst32[i * 32u + lane] = src_words[i * 32u + lane];
+            }
+        }
+    } else {
+        for (uint32_t w = lane; w < 1024u; w += 32u) {
+            uint32_t byte_base = w * 4u;
+            if (byte_base >= copy_bytes) break;
+            uint32_t val = zero_fill ? 0u : src_words[w];
+            if (byte_base + 4u <= copy_bytes &&
+                (reinterpret_cast<uint64_t>(dst_pg) & 3ull) == 0ull) {
+                reinterpret_cast<uint32_t*>(dst_pg)[w] = val;
+            } else {
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    if (byte_base + b < copy_bytes) {
+                        dst_pg[byte_base + b] = static_cast<uint8_t>((val >> (b * 8u)) & 0xFFu);
+                    }
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void vramx_reset_buffer_ptes_kernel(
+        uint32_t base_vpage,
+        uint32_t page_count,
+        vramx::VramxPTE* pte_table,
+        vramx::DeferredFreeQueue* df_queue,
+        uint32_t epoch) {
+    uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= page_count) return;
+    vramx::VramxPTE zero_pte = vramx::VramxPTE::make_zero_elided(epoch);
+    vramx::VramxPTE old_pte = vramx::atomic_swap_pte(&pte_table[base_vpage + tid], zero_pte);
+    if (df_queue != nullptr) {
+        df_queue->push_if_vram_compressed(old_pte, epoch);
+    }
+}
+
 #endif // __CUDACC__ || __CUDACC_RTC__

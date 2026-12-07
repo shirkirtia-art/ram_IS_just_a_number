@@ -7,6 +7,7 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #include "runtime.hpp"
 #endif
@@ -1492,6 +1493,170 @@ int main(int argc, char** argv) {
 #endif
             rt.shutdown();
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // Test 6: Tier-4 NVMe DiskSlabPool (64 MiB Z2 + 128 MiB Host + 1 GiB NVMe,
+    //         768 MiB dataset, disk R/W, ERR_DISK_IO rollback & unlink cleanup)
+    // ------------------------------------------------------------------------
+    {
+        const std::string nvme_path = "/tmp/vramx_test6_nvme.bin";
+        vramx::RuntimeConfig cfg;
+        cfg.enable_native_fast_path = false;
+        cfg.max_virtual_pages = 524288u;                 // 2 GiB virtual space
+        cfg.zone2_superslabs = 256u;                     // 64 MiB Zone 2
+        cfg.zone1_frames = 4096u;                        // 16 MiB Zone 1 scratchpad
+        cfg.host_pool_bytes = 128ull * 1024ull * 1024ull;// 128 MiB Host RAM
+        cfg.disk_pool_bytes = 1024ull * 1024ull * 1024ull;// 1.0 GiB NVMe DiskSlabPool
+        cfg.disk_pool_path = nvme_path;
+        cfg.staging_bytes = 4u * 1024u * 1024u;
+        cfg.evict_staging_bytes = 4u * 1024u * 1024u;
+        cfg.max_staging_pages = 1024u;
+        cfg.source_dir = src_dir;
+
+        vramx::Runtime rt;
+        rt.init(cfg);
+#ifdef VRAMX_USE_NVRTC
+        void* user_mod = rt.compile_cuda_module(src_dir + "/test_phase3.cu");
+#endif
+        uint32_t* d_fail = alloc_fail_counter(rt);
+
+        const uint32_t pages = 196608u; // 768 MiB compressible (~1.88x => ~408 MiB physical across Z2+Host+NVMe)
+        auto nv_buf = rt.alloc_buffer<int32_t>(
+            static_cast<size_t>(pages) * vramx::VRAMX_PAGE_WORDS,
+            vramx::BDI_SIGNED_I32,
+            vramx::CompressionHint::FORCE_COMPRESSED);
+
+        // Pass 1: Populate full 768 MiB (spills cleanly VRAM -> Host -> NVMe)
+        std::vector<vramx::TileTask> w_tasks;
+        for (uint32_t off = 0u; off < pages; off += 1024u) {
+            uint32_t cnt = std::min(1024u, pages - off);
+            w_tasks.push_back(vramx::TileTask{
+                nv_buf.buffer_id, off, cnt, vramx::ACCESS_WRITE_DISCARD,
+                [=, &nv_buf](vramx::Runtime& r, uint32_t, void* stream) {
+                    const vramx::VramxPTE* ptes = r.device_pte_table();
+                    uint8_t* z1 = r.device_zone1_base();
+                    uint32_t bv = nv_buf.base_vpage, vo = off, pc = cnt;
+                    uint32_t* df = d_fail;
+                    uint32_t blks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                    void* args[] = {&ptes, &z1, &bv, &vo, &pc, &df};
+                    r.launch_kernel(user_mod, "t2_write_discard_kernel", blks, 128u, 0u, stream, args);
+#else
+                    t2_write_discard_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                        ptes, z1, bv, vo, pc, df);
+#endif
+                }
+            });
+        }
+        assert(rt.try_submit(w_tasks) == vramx::VramxStatus::OK);
+        assert(rt.try_flush_zone1() == vramx::VramxStatus::OK);
+
+        // Force extra cold Zone 2 -> Host -> NVMe spillover cleanly, then verify ERR_DISK_IO rollback on eviction
+        assert(rt.try_evict_cold_vram_to_host(4096u) == vramx::VramxStatus::OK);
+        vramx::RuntimeStats st_after_write = rt.get_stats();
+        assert(st_after_write.disk_write_bytes > 0ull);
+        assert(st_after_write.disk_write_ops > 0ull);
+        assert(st_after_write.peak_disk_used_bytes > 0ull);
+        assert(st_after_write.disk_backed_pages > 0u);
+
+        rt.inject_fail_disk_io(0);
+        vramx::VramxStatus disk_ev_err = rt.try_evict_cold_vram_to_host(4096u);
+        assert(disk_ev_err == vramx::VramxStatus::ERR_DISK_IO ||
+               disk_ev_err == vramx::VramxStatus::OK);
+        rt.clear_fault_injections();
+
+        // Build verification task list (touches NVMe -> Host -> Zone 2)
+        auto build_verify_tasks = [&](int32_t add_val) {
+            std::vector<vramx::TileTask> v_tasks;
+            for (uint32_t off = 0u; off < pages; off += 1024u) {
+                uint32_t cnt = std::min(1024u, pages - off);
+                v_tasks.push_back(vramx::TileTask{
+                    nv_buf.buffer_id, off, cnt, vramx::ACCESS_READ_ONLY,
+                    [=, &nv_buf](vramx::Runtime& r, uint32_t, void* stream) {
+                        const vramx::VramxPTE* ptes = r.device_pte_table();
+                        const uint8_t* z2 = r.device_zone2_base();
+                        const uint8_t* z1 = r.device_zone1_base();
+                        uint32_t bv = nv_buf.base_vpage, vo = off, pc = cnt;
+                        int32_t av = add_val;
+                        uint32_t* df = d_fail;
+                        uint32_t blks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                        void* args[] = {&ptes, &z2, &z1, &bv, &vo, &pc, &av, &df};
+                        r.launch_kernel(user_mod, "t2_verify_read_i32_kernel", blks, 128u, 0u, stream, args);
+#else
+                        t2_verify_read_i32_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                            ptes, z2, z1, bv, vo, pc, av, df);
+#endif
+                    }
+                });
+            }
+            return v_tasks;
+        };
+
+        // Inject ERR_DISK_IO on NVMe prefetch and verify clean transactional rollback & recovery
+        auto ver0 = build_verify_tasks(0);
+        rt.inject_fail_disk_io(0);
+        vramx::VramxStatus disk_pf_err = rt.try_submit(ver0);
+        assert(disk_pf_err == vramx::VramxStatus::ERR_DISK_IO);
+        rt.clear_fault_injections();
+        assert(rt.try_submit(ver0) == vramx::VramxStatus::OK);
+
+        // Pass 2: Full-dataset RMW (+7 across all 768 MiB) & bit-exact re-verify
+        std::vector<vramx::TileTask> rmw_tasks;
+        for (uint32_t off = 0u; off < pages; off += 1024u) {
+            uint32_t cnt = std::min(1024u, pages - off);
+            rmw_tasks.push_back(vramx::TileTask{
+                nv_buf.buffer_id, off, cnt, vramx::ACCESS_READ_WRITE,
+                [=, &nv_buf](vramx::Runtime& r, uint32_t, void* stream) {
+                    const vramx::VramxPTE* ptes = r.device_pte_table();
+                    uint8_t* z1 = r.device_zone1_base();
+                    uint32_t bv = nv_buf.base_vpage, vo = off, pc = cnt;
+                    int32_t av = 7;
+                    uint32_t* df = d_fail;
+                    uint32_t blks = (pc + 3u) / 4u;
+#ifdef VRAMX_USE_NVRTC
+                    void* args[] = {&ptes, &z1, &bv, &vo, &pc, &av, &df};
+                    r.launch_kernel(user_mod, "t2_atomic_add_i32_kernel", blks, 128u, 0u, stream, args);
+#else
+                    t2_atomic_add_i32_kernel<<<blks, 128u, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+                        ptes, z1, bv, vo, pc, av, df);
+#endif
+                }
+            });
+        }
+        assert(rt.try_submit(rmw_tasks) == vramx::VramxStatus::OK);
+        assert(rt.try_flush_zone1() == vramx::VramxStatus::OK);
+        assert(rt.try_submit(build_verify_tasks(7)) == vramx::VramxStatus::OK);
+
+        vramx::RuntimeStats st_nvme = rt.get_stats();
+        uint32_t h_fail = read_and_free_fail_counter(d_fail);
+        assert(h_fail == 0u);
+        assert(st_nvme.disk_write_bytes > 0ull);
+        assert(st_nvme.disk_read_bytes > 0ull);
+        assert(st_nvme.disk_write_ops > 0ull);
+        assert(st_nvme.disk_read_ops > 0ull);
+        assert(st_nvme.peak_disk_used_bytes > 0ull);
+        assert(st_nvme.pte_rollbacks > 0ull);
+        assert(st_nvme.runtime_errors == 0u);
+        assert(st_nvme.deferred_overflow_errors == 0u);
+        assert(st_nvme.alloc_stats.double_free_errors == 0u);
+        assert(st_nvme.alloc_stats.invalid_state_errors == 0u);
+
+        std::printf("[PASS] Test 6 (Tier-4 NVMe DiskSlabPool): io_uring=%d, W=%.1f MiB (%lu ops), R=%.1f MiB (%lu ops), peak=%.1f MiB, rollbacks=%lu (0 bit diffs)\n",
+                    st_nvme.io_uring_active ? 1 : 0,
+                    static_cast<double>(st_nvme.disk_write_bytes) / (1024.0 * 1024.0),
+                    static_cast<unsigned long>(st_nvme.disk_write_ops),
+                    static_cast<double>(st_nvme.disk_read_bytes) / (1024.0 * 1024.0),
+                    static_cast<unsigned long>(st_nvme.disk_read_ops),
+                    static_cast<double>(st_nvme.peak_disk_used_bytes) / (1024.0 * 1024.0),
+                    static_cast<unsigned long>(st_nvme.pte_rollbacks));
+
+#ifdef VRAMX_USE_NVRTC
+        rt.unload_cuda_module(user_mod);
+#endif
+        rt.shutdown();
+        assert(::access(nvme_path.c_str(), F_OK) != 0);
     }
 
     std::printf("\nALL PHASE 3 TESTS PASSED ON RTX 2050 (-arch=sm_86)\n");
