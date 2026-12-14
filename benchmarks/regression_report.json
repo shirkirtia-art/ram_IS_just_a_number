@@ -1,76 +1,326 @@
 {
-  "git_head": "c67742a",
+  "git_head": "30f9990",
+  "git_branch": "feature/vramx-ai",
+  "git_dirty_code": false,
+  "source_tree_sha256": "83a1168ad7ecb071a213ddc2178d4f5f56d0986acfa8455e78eafb98f4142740",
+  "timestamp_utc": "2026-12-14T17:10:29.766580+00:00",
+  "test_command": "benchmarks/regression_runner.py --run-all --require-clean",
+  "exit_code": 0,
+  "benchmark_config": {
+    "require_studies": true,
+    "require_3_0_studies": true,
+    "require_clean": true,
+    "multi_gpu_hardware_present": 1
+  },
+  "codec_policy_thresholds": {
+    "strict_lossless": {
+      "max_loss_diff": 1e-05,
+      "max_param_diff": 0.0001,
+      "max_step0_grad_rel_l2": 1e-06,
+      "max_logit_kl": 1e-05,
+      "max_kv_rmse": 1e-05,
+      "min_token_parity": 1.0
+    },
+    "fp8_e4m3": {
+      "max_logit_kl_train": 0.05,
+      "max_logit_kl_kv": 0.01,
+      "max_ppl_rel_train": 0.03,
+      "max_ppl_rel_kv": 0.02,
+      "min_kv_cos_sim": 0.995,
+      "min_out_cos_sim": 0.995,
+      "min_token_parity": 0.95
+    },
+    "int8_per_block": {
+      "max_logit_kl_train": 0.05,
+      "max_logit_kl_kv": 0.01,
+      "max_ppl_rel_train": 0.03,
+      "max_ppl_rel_kv": 0.02,
+      "min_token_parity": 0.95
+    },
+    "nf4_grouped": {
+      "min_weight_cos_sim": 0.99,
+      "max_ppl_rel_delta": 0.02
+    },
+    "experimental_learned": {
+      "tier": "EXPERIMENTAL",
+      "production_gate": false,
+      "note": "Track metrics separately; excluded from production lossless/quantized acceptance."
+    }
+  },
   "environment": {
     "gpu": "NVIDIA GeForce RTX 2050",
     "compute_capability": "8.6",
+    "vram_total_mib": 3770.6,
+    "driver_version": "595.112.07",
     "cuda": "13.0",
-    "pytorch": "2.12.0+cu130"
+    "pytorch": "2.12.0+cu130",
+    "python_version": "3.12.3",
+    "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39"
   },
   "checks": [
     {
+      "area": "training::A. Native PyTorch",
+      "status": "PASS",
+      "baseline_step_ms": 21.34,
+      "latest_step_ms": 6.24,
+      "step_ms_delta_pct": -70.76,
+      "baseline_vram_mib": 176.43,
+      "latest_vram_mib": 176.43,
+      "vram_delta_pct": 0.0,
+      "loss_diff": 0.0,
+      "max_param_diff": 0.0
+    },
+    {
       "area": "training::C. libvramx + Adaptive Lossless",
+      "status": "PASS",
       "baseline_step_ms": 93.28,
-      "latest_step_ms": 42.9,
-      "step_ms_delta_pct": -54.01,
+      "latest_step_ms": 29.86,
+      "step_ms_delta_pct": -67.99,
       "baseline_vram_mib": 199.05,
       "latest_vram_mib": 199.05,
       "vram_delta_pct": 0.0,
-      "max_param_diff": 1.5e-06
+      "loss_diff": 0.0,
+      "max_param_diff": 4e-07
+    },
+    {
+      "area": "training::D. libvramx + AI Quantization",
+      "status": "PASS",
+      "baseline_step_ms": 61.75,
+      "latest_step_ms": 24.87,
+      "step_ms_delta_pct": -59.72,
+      "baseline_vram_mib": 160.81,
+      "latest_vram_mib": 160.74,
+      "vram_delta_pct": -0.04,
+      "loss_diff": 0.0136719,
+      "max_param_diff": 0.0227519
     },
     {
       "area": "training::E. Complete VRAMX-AI",
+      "status": "PASS",
       "baseline_step_ms": 90.85,
-      "latest_step_ms": 29.71,
-      "step_ms_delta_pct": -67.3,
+      "latest_step_ms": 31.1,
+      "step_ms_delta_pct": -65.77,
       "baseline_vram_mib": 156.26,
       "latest_vram_mib": 156.26,
       "vram_delta_pct": 0.0,
-      "max_param_diff": 1.5e-06
+      "loss_diff": 0.0,
+      "max_param_diff": 4e-07
+    },
+    {
+      "area": "inference::A. Native PyTorch",
+      "status": "PASS",
+      "baseline_tok_s": 667.8,
+      "latest_tok_s": 892.1,
+      "tok_s_delta_pct": 33.59,
+      "baseline_first_token_ms": 12.26,
+      "latest_first_token_ms": 3.09,
+      "first_token_delta_pct": -74.8,
+      "kv_comp_ratio": 1.0,
+      "kv_rmse": 0.0,
+      "kv_cos_sim": 1.0,
+      "out_cos_sim": 1.0
     },
     {
       "area": "inference::C. libvramx + Adaptive Lossless",
+      "status": "PASS",
       "baseline_tok_s": 156.1,
-      "latest_tok_s": 438.0,
-      "tok_s_delta_pct": 180.59,
+      "latest_tok_s": 449.1,
+      "tok_s_delta_pct": 187.7,
       "baseline_first_token_ms": 27.28,
-      "latest_first_token_ms": 19.38,
-      "first_token_delta_pct": -28.96,
+      "latest_first_token_ms": 18.08,
+      "first_token_delta_pct": -33.72,
       "kv_comp_ratio": 1.0,
+      "kv_rmse": 0.0,
+      "kv_cos_sim": 1.0,
       "out_cos_sim": 1.0
     },
     {
       "area": "inference::D. libvramx + AI Quantization",
+      "status": "PASS",
       "baseline_tok_s": 75.9,
-      "latest_tok_s": 247.8,
-      "tok_s_delta_pct": 226.48,
+      "latest_tok_s": 212.5,
+      "tok_s_delta_pct": 179.97,
       "baseline_first_token_ms": 50.68,
-      "latest_first_token_ms": 30.71,
-      "first_token_delta_pct": -39.4,
+      "latest_first_token_ms": 31.7,
+      "first_token_delta_pct": -37.45,
       "kv_comp_ratio": 3.0,
+      "kv_rmse": 0.014491,
+      "kv_cos_sim": 0.999688,
       "out_cos_sim": 0.999973
     },
     {
       "area": "inference::E. Complete VRAMX-AI",
+      "status": "PASS",
       "baseline_tok_s": 71.5,
-      "latest_tok_s": 242.0,
-      "tok_s_delta_pct": 238.46,
+      "latest_tok_s": 256.3,
+      "tok_s_delta_pct": 258.46,
       "baseline_first_token_ms": 55.88,
-      "latest_first_token_ms": 29.41,
-      "first_token_delta_pct": -47.37,
+      "latest_first_token_ms": 27.68,
+      "first_token_delta_pct": -50.47,
       "kv_comp_ratio": 3.0,
+      "kv_rmse": 0.014491,
+      "kv_cos_sim": 0.999688,
       "out_cos_sim": 0.999973
     },
     {
       "area": "kv_12k_scaling",
-      "baseline_vram_mib": 182.38,
-      "latest_vram_mib": 176.27,
-      "vram_delta_pct": -3.35,
+      "status": "PASS",
+      "logical_kv_mib": 768.0,
+      "native_peak_vram_mib": 784.25,
+      "baseline_vramx_peak_vram_mib": 182.38,
+      "latest_vramx_peak_vram_mib": 176.27,
+      "vram_delta_vs_baseline_vramx_pct": -3.35,
+      "vram_reduction_vs_native_factor": 4.45,
+      "logical_kv_to_gpu_kv_factor": 6.0,
       "baseline_ms": 1004.82,
-      "latest_ms": 496.25,
-      "elapsed_delta_pct": -50.61,
-      "vram_reduction_ratio": 4.45
+      "latest_ms": 501.9,
+      "elapsed_delta_pct": -50.05
+    },
+    {
+      "area": "quality_study1::vramx_lossless",
+      "status": "PASS",
+      "grad_rel_l2_step0": 0.0,
+      "grad_cos_step0": 1.0,
+      "val_ppl_mean": 6.198,
+      "ppl_rel_delta": 0.0,
+      "logit_kl_vs_native": 0.0,
+      "val_acc_mean_pct": 53.11
+    },
+    {
+      "area": "quality_study1::act_int8_only",
+      "status": "PASS",
+      "grad_rel_l2_step0": 0.004677,
+      "grad_cos_step0": 0.999989,
+      "val_ppl_mean": 6.197,
+      "ppl_rel_delta": -0.00016,
+      "logit_kl_vs_native": 0.000439,
+      "val_acc_mean_pct": 53.13
+    },
+    {
+      "area": "quality_study1::act_fp8_only",
+      "status": "PASS",
+      "grad_rel_l2_step0": 0.028125,
+      "grad_cos_step0": 0.999604,
+      "val_ppl_mean": 6.186,
+      "ppl_rel_delta": -0.00194,
+      "logit_kl_vs_native": 0.006464,
+      "val_acc_mean_pct": 52.99
+    },
+    {
+      "area": "quality_study1::opt_fp8_only",
+      "status": "PASS",
+      "grad_rel_l2_step0": 0.0,
+      "grad_cos_step0": 1.0,
+      "val_ppl_mean": 6.262,
+      "ppl_rel_delta": 0.01033,
+      "logit_kl_vs_native": 0.003127,
+      "val_acc_mean_pct": 53.02
+    },
+    {
+      "area": "quality_study1::combined_int8_act_fp8_opt",
+      "status": "PASS",
+      "grad_rel_l2_step0": 0.004677,
+      "grad_cos_step0": 0.999989,
+      "val_ppl_mean": 6.269,
+      "ppl_rel_delta": 0.01146,
+      "logit_kl_vs_native": 0.003531,
+      "val_acc_mean_pct": 53.04
+    },
+    {
+      "area": "kv_ctx4096::vramx_lossless_z2_z3",
+      "status": "PASS",
+      "ratio": 1.0,
+      "kv_l0_rmse": 0.0,
+      "logit_kl": -0.0,
+      "nat_ppl": 2.577,
+      "vramx_ppl": 2.577,
+      "gen_token_match": "24/24"
+    },
+    {
+      "area": "kv_ctx4096::vramx_fp8_warm_cold",
+      "status": "PASS",
+      "ratio": 3.66,
+      "kv_l0_rmse": 0.032327,
+      "logit_kl": 2e-06,
+      "nat_ppl": 2.577,
+      "vramx_ppl": 2.575,
+      "gen_token_match": "24/24"
+    },
+    {
+      "area": "kv_ctx4096::vramx_int8_warm_cold",
+      "status": "PASS",
+      "ratio": 3.47,
+      "kv_l0_rmse": 0.007,
+      "logit_kl": 0.0,
+      "nat_ppl": 2.577,
+      "vramx_ppl": 2.576,
+      "gen_token_match": "24/24"
+    },
+    {
+      "area": "kv_ctx4096::vramx_fp8_zone4_ssd_spill",
+      "status": "PASS",
+      "ratio": 3.5,
+      "kv_l0_rmse": 0.038738,
+      "logit_kl": 3e-06,
+      "nat_ppl": 2.577,
+      "vramx_ppl": 2.577,
+      "gen_token_match": "24/24"
+    },
+    {
+      "area": "hf_model::HuggingFaceTB/SmolLM2-135M",
+      "status": "PASS",
+      "short_gen_token_match": "24/24",
+      "multi_turn_token_match": "24/24",
+      "long_gen_token_match": "16/16",
+      "short_logit_kl": 0.0,
+      "safetensors_ckpt_max_logit_diff": 0.0
+    },
+    {
+      "area": "hf_model::Qwen/Qwen2.5-0.5B",
+      "status": "PASS",
+      "short_gen_token_match": "24/24",
+      "multi_turn_token_match": "24/24",
+      "long_gen_token_match": "16/16",
+      "short_logit_kl": 0.0,
+      "safetensors_ckpt_max_logit_diff": 0.0
+    },
+    {
+      "area": "pytorch::ResNet",
+      "status": "PASS",
+      "step0_grad_rel_l2": 0.0,
+      "max_param_diff_vs_native": 0.0
+    },
+    {
+      "area": "phase9_resnet_fix",
+      "status": "PASS",
+      "step0_grad_rel_l2": 0.0,
+      "step3_max_param_diff": 0.0
+    },
+    {
+      "area": "training_ckpt_resume",
+      "status": "PASS",
+      "resume_vs_uninterrupted_loss_diff": 0.0,
+      "resume_vs_uninterrupted_param_diff": 0.0,
+      "opt_exp_avg_max_diff": 0.0
+    },
+    {
+      "area": "hf_training_ckpt_resume",
+      "status": "PASS",
+      "model_id": "HuggingFaceTB/SmolLM2-135M",
+      "max_loss_resume_diff": 0.0,
+      "max_weight_resume_diff": 0.0,
+      "vram_saved_mib": 269.74
+    },
+    {
+      "area": "reliability_leaks_and_ssd_wear",
+      "status": "PASS",
+      "gpu_alloc_leak_mib": 0.0,
+      "open_fd_leak": 0,
+      "dangling_ssd_swap_files": 0,
+      "ssd_write_amplification": 0.462
     }
   ],
+  "missing_checks": [],
   "regressions_detected": [],
   "status": "PASS"
 }

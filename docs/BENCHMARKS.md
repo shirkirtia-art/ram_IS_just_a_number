@@ -83,3 +83,12 @@ Evaluated on a genuinely trained `4`-layer Causal Transformer (`1,853,568` param
 | `shared_basis_tile` `[EXP]` | 21.23x | 0.331 | 0.126627 | 0.413757 | 144.843 | 1.96% | 195,002 |
 
 Post-hoc uncalibrated SVD (`25%` rank) and `SharedBasisTile` (`32` tiles) severely degrade perplexity on trained dense Transformer matrices, whereas deterministic `INT8`/`FP8`/`NF4` preserve validation perplexity cleanly.
+
+## 7. VRAMX-AI 3.0 Reference & Memory Comparison Clarification
+
+Latest clean-HEAD (`30f9990`) multi-repetition (`1` warmup + `5` steady reps), real Hugging Face (`SmolLM2-135M`, `Qwen2.5-0.5B`), `8K/12K` MQA/GQA/MHA KV matrix, checkpoint-resume, and leak-soak benchmarks are documented in [`docs/PERFORMANCE_REPORT.md`](file:///home/ciphyrtech/RAM/docs/PERFORMANCE_REPORT.md) and [`docs/PERFORMANCE_REGRESSION_REPORT.md`](file:///home/ciphyrtech/RAM/docs/PERFORMANCE_REGRESSION_REPORT.md).
+
+Specifically for the `12,288`-token KV scaling benchmark (`768.0 MiB` logical FP16 KV):
+- **`4.45x`** denotes peak VRAM reduction vs **Native Contiguous PyTorch** (`784.25 MiB` -> `176.27 MiB`).
+- **`-3.35%`** denotes the revision-to-revision peak VRAM reduction from `vramx_ai_2_0_baseline` (`182.38 MiB` -> `176.27 MiB`), while elapsed time dropped `-50.05%` (`1,004.82 -> 501.90 ms`).
+- **`6.00x`** denotes GPU-resident KV compression/tiering (`768.00 MiB` logical KV -> `128.00 MiB` across Zone 1 + Zone 2).

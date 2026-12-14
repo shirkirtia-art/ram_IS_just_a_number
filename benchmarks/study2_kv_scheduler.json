@@ -4,8 +4,8 @@
       {
         "context": 256,
         "mode": "vramx_lossless_z2_z3",
-        "native_ms": 34.25,
-        "vramx_ms": 29.08,
+        "native_ms": 21.32,
+        "vramx_ms": 21.93,
         "native_kv_mib": 0.625,
         "vramx_kv_phys_mib": 0.625,
         "ratio": 1.0,
@@ -26,8 +26,8 @@
       {
         "context": 256,
         "mode": "vramx_fp8_warm_cold",
-        "native_ms": 34.25,
-        "vramx_ms": 14.93,
+        "native_ms": 21.32,
+        "vramx_ms": 14.01,
         "native_kv_mib": 0.625,
         "vramx_kv_phys_mib": 0.344,
         "ratio": 1.82,
@@ -48,8 +48,8 @@
       {
         "context": 256,
         "mode": "vramx_int8_warm_cold",
-        "native_ms": 34.25,
-        "vramx_ms": 12.94,
+        "native_ms": 21.32,
+        "vramx_ms": 17.05,
         "native_kv_mib": 0.625,
         "vramx_kv_phys_mib": 0.35,
         "ratio": 1.79,
@@ -70,8 +70,8 @@
       {
         "context": 256,
         "mode": "vramx_fp8_zone4_ssd_spill",
-        "native_ms": 34.25,
-        "vramx_ms": 6.1,
+        "native_ms": 21.32,
+        "vramx_ms": 5.39,
         "native_kv_mib": 0.625,
         "vramx_kv_phys_mib": 0.344,
         "ratio": 1.82,
@@ -92,8 +92,8 @@
       {
         "context": 512,
         "mode": "vramx_lossless_z2_z3",
-        "native_ms": 2.94,
-        "vramx_ms": 12.44,
+        "native_ms": 2.86,
+        "vramx_ms": 10.88,
         "native_kv_mib": 1.125,
         "vramx_kv_phys_mib": 1.125,
         "ratio": 1.0,
@@ -114,8 +114,8 @@
       {
         "context": 512,
         "mode": "vramx_fp8_warm_cold",
-        "native_ms": 2.94,
-        "vramx_ms": 19.22,
+        "native_ms": 2.86,
+        "vramx_ms": 17.51,
         "native_kv_mib": 1.125,
         "vramx_kv_phys_mib": 0.469,
         "ratio": 2.4,
@@ -136,8 +136,8 @@
       {
         "context": 512,
         "mode": "vramx_int8_warm_cold",
-        "native_ms": 2.94,
-        "vramx_ms": 23.56,
+        "native_ms": 2.86,
+        "vramx_ms": 19.88,
         "native_kv_mib": 1.125,
         "vramx_kv_phys_mib": 0.482,
         "ratio": 2.33,
@@ -158,8 +158,8 @@
       {
         "context": 512,
         "mode": "vramx_fp8_zone4_ssd_spill",
-        "native_ms": 2.94,
-        "vramx_ms": 18.82,
+        "native_ms": 2.86,
+        "vramx_ms": 20.92,
         "native_kv_mib": 1.125,
         "vramx_kv_phys_mib": 0.469,
         "ratio": 2.4,
@@ -180,8 +180,8 @@
       {
         "context": 1024,
         "mode": "vramx_lossless_z2_z3",
-        "native_ms": 6.19,
-        "vramx_ms": 29.36,
+        "native_ms": 6.11,
+        "vramx_ms": 28.9,
         "native_kv_mib": 2.125,
         "vramx_kv_phys_mib": 2.125,
         "ratio": 1.0,
@@ -202,8 +202,8 @@
       {
         "context": 1024,
         "mode": "vramx_fp8_warm_cold",
-        "native_ms": 6.19,
-        "vramx_ms": 51.05,
+        "native_ms": 6.11,
+        "vramx_ms": 48.48,
         "native_kv_mib": 2.125,
         "vramx_kv_phys_mib": 0.719,
         "ratio": 2.95,
@@ -224,8 +224,8 @@
       {
         "context": 1024,
         "mode": "vramx_int8_warm_cold",
-        "native_ms": 6.19,
-        "vramx_ms": 61.22,
+        "native_ms": 6.11,
+        "vramx_ms": 58.24,
         "native_kv_mib": 2.125,
         "vramx_kv_phys_mib": 0.748,
         "ratio": 2.84,
@@ -246,8 +246,8 @@
       {
         "context": 1024,
         "mode": "vramx_fp8_zone4_ssd_spill",
-        "native_ms": 6.19,
-        "vramx_ms": 48.24,
+        "native_ms": 6.11,
+        "vramx_ms": 48.15,
         "native_kv_mib": 2.125,
         "vramx_kv_phys_mib": 0.719,
         "ratio": 2.95,
@@ -268,8 +268,8 @@
       {
         "context": 2048,
         "mode": "vramx_lossless_z2_z3",
-        "native_ms": 15.65,
-        "vramx_ms": 72.76,
+        "native_ms": 15.61,
+        "vramx_ms": 66.33,
         "native_kv_mib": 4.125,
         "vramx_kv_phys_mib": 4.125,
         "ratio": 1.0,
@@ -290,8 +290,8 @@
       {
         "context": 2048,
         "mode": "vramx_fp8_warm_cold",
-        "native_ms": 15.65,
-        "vramx_ms": 112.13,
+        "native_ms": 15.61,
+        "vramx_ms": 102.81,
         "native_kv_mib": 4.125,
         "vramx_kv_phys_mib": 1.22,
         "ratio": 3.38,
@@ -312,8 +312,8 @@
       {
         "context": 2048,
         "mode": "vramx_int8_warm_cold",
-        "native_ms": 15.65,
-        "vramx_ms": 179.66,
+        "native_ms": 15.61,
+        "vramx_ms": 176.8,
         "native_kv_mib": 4.125,
         "vramx_kv_phys_mib": 1.279,
         "ratio": 3.22,
@@ -334,8 +334,8 @@
       {
         "context": 2048,
         "mode": "vramx_fp8_zone4_ssd_spill",
-        "native_ms": 15.65,
-        "vramx_ms": 109.88,
+        "native_ms": 15.61,
+        "vramx_ms": 110.11,
         "native_kv_mib": 4.125,
         "vramx_kv_phys_mib": 1.22,
         "ratio": 3.38,
@@ -356,8 +356,8 @@
       {
         "context": 4096,
         "mode": "vramx_lossless_z2_z3",
-        "native_ms": 48.48,
-        "vramx_ms": 192.12,
+        "native_ms": 48.11,
+        "vramx_ms": 185.43,
         "native_kv_mib": 8.125,
         "vramx_kv_phys_mib": 8.125,
         "ratio": 1.0,
@@ -378,8 +378,8 @@
       {
         "context": 4096,
         "mode": "vramx_fp8_warm_cold",
-        "native_ms": 48.48,
-        "vramx_ms": 270.55,
+        "native_ms": 48.11,
+        "vramx_ms": 256.0,
         "native_kv_mib": 8.125,
         "vramx_kv_phys_mib": 2.221,
         "ratio": 3.66,
@@ -400,8 +400,8 @@
       {
         "context": 4096,
         "mode": "vramx_int8_warm_cold",
-        "native_ms": 48.48,
-        "vramx_ms": 681.51,
+        "native_ms": 48.11,
+        "vramx_ms": 605.17,
         "native_kv_mib": 8.125,
         "vramx_kv_phys_mib": 2.342,
         "ratio": 3.47,
@@ -422,12 +422,12 @@
       {
         "context": 4096,
         "mode": "vramx_fp8_zone4_ssd_spill",
-        "native_ms": 48.48,
-        "vramx_ms": 490.05,
+        "native_ms": 48.11,
+        "vramx_ms": 460.82,
         "native_kv_mib": 8.125,
-        "vramx_kv_phys_mib": 2.319,
+        "vramx_kv_phys_mib": 2.321,
         "ratio": 3.5,
-        "ssd_write_kib": 969.1,
+        "ssd_write_kib": 971.2,
         "kv_l0_rmse": 0.038738,
         "logit_max_diff": 0.04107,
         "logit_kl": 3e-06,
@@ -443,15 +443,187 @@
       }
     ],
     "layer_ahead_prefetch_eval": {
-      "with_prefetch_8tok_ms": 21.78,
-      "without_prefetch_8tok_ms": 22.98,
+      "with_prefetch_8tok_ms": 21.8,
+      "without_prefetch_8tok_ms": 18.69,
       "prefetch_stats": {
         "prefetches_issued": 60,
         "prefetch_hits": 0,
         "prefetch_misses": 0,
         "prefetch_hit_rate": 0.0
       }
-    }
+    },
+    "extended_8k_12k_rows": [
+      {
+        "context": 8192,
+        "mode": "vramx_lossless_ssd",
+        "native_ms": 176.19,
+        "vramx_ms": 588.25,
+        "logical_kv_mib": 16.062,
+        "physical_kv_mib": 15.25,
+        "ratio": 1.05,
+        "ssd_write_kib": 9984.2,
+        "ssd_read_kib": 226101.7,
+        "logit_kl": 0.0,
+        "nat_ppl": 125.753,
+        "vramx_ppl": 125.753,
+        "gen_token_match": "16/16",
+        "tiers": {
+          "zone1_hot_gpu": 8,
+          "zone2_compressed_gpu": 16,
+          "zone3_host_ram": 232,
+          "zone4_ssd": 0
+        }
+      },
+      {
+        "context": 8192,
+        "mode": "vramx_fp8_mixed_hot_warm_cold",
+        "native_ms": 176.19,
+        "vramx_ms": 395.3,
+        "logical_kv_mib": 16.062,
+        "physical_kv_mib": 4.377,
+        "ratio": 3.67,
+        "ssd_write_kib": 0.0,
+        "ssd_read_kib": 0.0,
+        "logit_kl": -0.0,
+        "nat_ppl": 125.753,
+        "vramx_ppl": 125.753,
+        "gen_token_match": "16/16",
+        "tiers": {
+          "zone1_hot_gpu": 8,
+          "zone2_compressed_gpu": 16,
+          "zone3_host_ram": 232,
+          "zone4_ssd": 0
+        }
+      },
+      {
+        "context": 12288,
+        "mode": "vramx_lossless_ssd",
+        "native_ms": 370.23,
+        "vramx_ms": 1280.73,
+        "logical_kv_mib": 24.062,
+        "physical_kv_mib": 22.679,
+        "ratio": 1.06,
+        "ssd_write_kib": 17591.4,
+        "ssd_read_kib": 468818.5,
+        "logit_kl": 0.0,
+        "nat_ppl": 117.949,
+        "vramx_ppl": 117.949,
+        "gen_token_match": "16/16",
+        "tiers": {
+          "zone1_hot_gpu": 8,
+          "zone2_compressed_gpu": 16,
+          "zone3_host_ram": 360,
+          "zone4_ssd": 0
+        }
+      },
+      {
+        "context": 12288,
+        "mode": "vramx_fp8_mixed_hot_warm_cold",
+        "native_ms": 370.23,
+        "vramx_ms": 1053.24,
+        "logical_kv_mib": 24.062,
+        "physical_kv_mib": 6.526,
+        "ratio": 3.69,
+        "ssd_write_kib": 1824.3,
+        "ssd_read_kib": 37689.7,
+        "logit_kl": 0.0,
+        "nat_ppl": 117.949,
+        "vramx_ppl": 117.951,
+        "gen_token_match": "16/16",
+        "tiers": {
+          "zone1_hot_gpu": 8,
+          "zone2_compressed_gpu": 16,
+          "zone3_host_ram": 360,
+          "zone4_ssd": 0
+        }
+      }
+    ],
+    "architecture_kv_matrix": [
+      {
+        "config": "MQA_b1_hd64",
+        "batch": 1,
+        "q_heads": 8,
+        "kv_heads": 1,
+        "head_dim": 64,
+        "seq_len": 512,
+        "mode": "lossless_z4_ssd",
+        "logical_kv_mib": 0.125,
+        "physical_kv_mib": 0.125,
+        "ssd_write_kib": 0.0,
+        "attn_out_rmse": 0.0,
+        "attn_out_cos_sim": 1.0
+      },
+      {
+        "config": "MQA_b1_hd64",
+        "batch": 1,
+        "q_heads": 8,
+        "kv_heads": 1,
+        "head_dim": 64,
+        "seq_len": 512,
+        "mode": "fp8_mixed",
+        "logical_kv_mib": 0.125,
+        "physical_kv_mib": 0.078,
+        "ssd_write_kib": 0.0,
+        "attn_out_rmse": 0.000206,
+        "attn_out_cos_sim": 0.999742
+      },
+      {
+        "config": "GQA_b4_hd128",
+        "batch": 4,
+        "q_heads": 16,
+        "kv_heads": 4,
+        "head_dim": 128,
+        "seq_len": 512,
+        "mode": "lossless_z4_ssd",
+        "logical_kv_mib": 4.0,
+        "physical_kv_mib": 4.0,
+        "ssd_write_kib": 0.0,
+        "attn_out_rmse": 0.0,
+        "attn_out_cos_sim": 1.0
+      },
+      {
+        "config": "GQA_b4_hd128",
+        "batch": 4,
+        "q_heads": 16,
+        "kv_heads": 4,
+        "head_dim": 128,
+        "seq_len": 512,
+        "mode": "fp8_mixed",
+        "logical_kv_mib": 4.0,
+        "physical_kv_mib": 2.75,
+        "ssd_write_kib": 0.0,
+        "attn_out_rmse": 0.000205,
+        "attn_out_cos_sim": 0.999728
+      },
+      {
+        "config": "MHA_b2_hd64",
+        "batch": 2,
+        "q_heads": 8,
+        "kv_heads": 8,
+        "head_dim": 64,
+        "seq_len": 512,
+        "mode": "lossless_z4_ssd",
+        "logical_kv_mib": 2.0,
+        "physical_kv_mib": 2.0,
+        "ssd_write_kib": 0.0,
+        "attn_out_rmse": 0.0,
+        "attn_out_cos_sim": 1.0
+      },
+      {
+        "config": "MHA_b2_hd64",
+        "batch": 2,
+        "q_heads": 8,
+        "kv_heads": 8,
+        "head_dim": 64,
+        "seq_len": 512,
+        "mode": "fp8_mixed",
+        "logical_kv_mib": 2.0,
+        "physical_kv_mib": 1.25,
+        "ssd_write_kib": 0.0,
+        "attn_out_rmse": 0.000199,
+        "attn_out_cos_sim": 0.999746
+      }
+    ]
   },
   "section6_scheduler_study": [
     {
@@ -462,8 +634,8 @@
       "page_faults": 240,
       "evictions": 216,
       "migration_mib": 28.5,
-      "sched_overhead_ms": 1.326,
-      "est_total_ms": 15.24
+      "sched_overhead_ms": 1.287,
+      "est_total_ms": 15.2
     },
     {
       "workload": "1_sequential_scan",
@@ -473,8 +645,8 @@
       "page_faults": 240,
       "evictions": 216,
       "migration_mib": 28.5,
-      "sched_overhead_ms": 1.375,
-      "est_total_ms": 15.29
+      "sched_overhead_ms": 1.342,
+      "est_total_ms": 15.26
     },
     {
       "workload": "1_sequential_scan",
@@ -484,8 +656,8 @@
       "page_faults": 240,
       "evictions": 216,
       "migration_mib": 28.5,
-      "sched_overhead_ms": 1.248,
-      "est_total_ms": 15.16
+      "sched_overhead_ms": 1.214,
+      "est_total_ms": 15.13
     },
     {
       "workload": "1_sequential_scan",
@@ -495,8 +667,8 @@
       "page_faults": 240,
       "evictions": 216,
       "migration_mib": 28.5,
-      "sched_overhead_ms": 1.344,
-      "est_total_ms": 15.26
+      "sched_overhead_ms": 1.318,
+      "est_total_ms": 15.23
     },
     {
       "workload": "1_sequential_scan",
@@ -506,8 +678,8 @@
       "page_faults": 240,
       "evictions": 216,
       "migration_mib": 28.5,
-      "sched_overhead_ms": 2.765,
-      "est_total_ms": 16.68
+      "sched_overhead_ms": 2.726,
+      "est_total_ms": 16.64
     },
     {
       "workload": "2_zipf_random",
@@ -517,8 +689,8 @@
       "page_faults": 160,
       "evictions": 136,
       "migration_mib": 18.5,
-      "sched_overhead_ms": 1.13,
-      "est_total_ms": 10.16
+      "sched_overhead_ms": 1.11,
+      "est_total_ms": 10.14
     },
     {
       "workload": "2_zipf_random",
@@ -528,8 +700,8 @@
       "page_faults": 165,
       "evictions": 141,
       "migration_mib": 19.12,
-      "sched_overhead_ms": 1.182,
-      "est_total_ms": 10.52
+      "sched_overhead_ms": 1.141,
+      "est_total_ms": 10.48
     },
     {
       "workload": "2_zipf_random",
@@ -539,8 +711,8 @@
       "page_faults": 156,
       "evictions": 132,
       "migration_mib": 18.0,
-      "sched_overhead_ms": 0.983,
-      "est_total_ms": 9.77
+      "sched_overhead_ms": 0.946,
+      "est_total_ms": 9.73
     },
     {
       "workload": "2_zipf_random",
@@ -550,8 +722,8 @@
       "page_faults": 162,
       "evictions": 138,
       "migration_mib": 18.75,
-      "sched_overhead_ms": 1.129,
-      "est_total_ms": 10.28
+      "sched_overhead_ms": 1.062,
+      "est_total_ms": 10.22
     },
     {
       "workload": "2_zipf_random",
@@ -561,8 +733,8 @@
       "page_faults": 157,
       "evictions": 133,
       "migration_mib": 18.12,
-      "sched_overhead_ms": 1.96,
-      "est_total_ms": 10.81
+      "sched_overhead_ms": 1.859,
+      "est_total_ms": 10.71
     },
     {
       "workload": "3_hot_set_plus_scan",
@@ -572,8 +744,8 @@
       "page_faults": 128,
       "evictions": 104,
       "migration_mib": 14.5,
-      "sched_overhead_ms": 0.74,
-      "est_total_ms": 7.82
+      "sched_overhead_ms": 0.695,
+      "est_total_ms": 7.78
     },
     {
       "workload": "3_hot_set_plus_scan",
@@ -583,8 +755,8 @@
       "page_faults": 224,
       "evictions": 200,
       "migration_mib": 26.5,
-      "sched_overhead_ms": 1.511,
-      "est_total_ms": 14.45
+      "sched_overhead_ms": 1.405,
+      "est_total_ms": 14.34
     },
     {
       "workload": "3_hot_set_plus_scan",
@@ -594,8 +766,8 @@
       "page_faults": 224,
       "evictions": 200,
       "migration_mib": 26.5,
-      "sched_overhead_ms": 1.258,
-      "est_total_ms": 14.2
+      "sched_overhead_ms": 1.202,
+      "est_total_ms": 14.14
     },
     {
       "workload": "3_hot_set_plus_scan",
@@ -605,8 +777,8 @@
       "page_faults": 134,
       "evictions": 110,
       "migration_mib": 15.25,
-      "sched_overhead_ms": 0.802,
-      "est_total_ms": 8.25
+      "sched_overhead_ms": 0.758,
+      "est_total_ms": 8.2
     },
     {
       "workload": "3_hot_set_plus_scan",
@@ -616,8 +788,8 @@
       "page_faults": 112,
       "evictions": 88,
       "migration_mib": 12.5,
-      "sched_overhead_ms": 1.209,
-      "est_total_ms": 7.31
+      "sched_overhead_ms": 1.151,
+      "est_total_ms": 7.25
     },
     {
       "workload": "4_transformer_training",
@@ -627,8 +799,8 @@
       "page_faults": 212,
       "evictions": 188,
       "migration_mib": 25.0,
-      "sched_overhead_ms": 1.486,
-      "est_total_ms": 13.69
+      "sched_overhead_ms": 1.402,
+      "est_total_ms": 13.61
     },
     {
       "workload": "4_transformer_training",
@@ -638,8 +810,8 @@
       "page_faults": 163,
       "evictions": 139,
       "migration_mib": 18.88,
-      "sched_overhead_ms": 1.15,
-      "est_total_ms": 10.37
+      "sched_overhead_ms": 1.089,
+      "est_total_ms": 10.3
     },
     {
       "workload": "4_transformer_training",
@@ -649,8 +821,8 @@
       "page_faults": 197,
       "evictions": 173,
       "migration_mib": 23.12,
-      "sched_overhead_ms": 1.266,
-      "est_total_ms": 12.56
+      "sched_overhead_ms": 1.209,
+      "est_total_ms": 12.5
     },
     {
       "workload": "4_transformer_training",
@@ -660,8 +832,8 @@
       "page_faults": 170,
       "evictions": 146,
       "migration_mib": 19.75,
-      "sched_overhead_ms": 1.125,
-      "est_total_ms": 10.77
+      "sched_overhead_ms": 1.065,
+      "est_total_ms": 10.71
     },
     {
       "workload": "4_transformer_training",
@@ -671,8 +843,8 @@
       "page_faults": 178,
       "evictions": 154,
       "migration_mib": 20.75,
-      "sched_overhead_ms": 2.161,
-      "est_total_ms": 12.29
+      "sched_overhead_ms": 2.08,
+      "est_total_ms": 12.21
     },
     {
       "workload": "5_llm_inference",
@@ -682,8 +854,8 @@
       "page_faults": 190,
       "evictions": 166,
       "migration_mib": 22.25,
-      "sched_overhead_ms": 1.377,
-      "est_total_ms": 12.24
+      "sched_overhead_ms": 1.306,
+      "est_total_ms": 12.17
     },
     {
       "workload": "5_llm_inference",
@@ -693,8 +865,8 @@
       "page_faults": 160,
       "evictions": 136,
       "migration_mib": 18.5,
-      "sched_overhead_ms": 1.193,
-      "est_total_ms": 10.23
+      "sched_overhead_ms": 1.146,
+      "est_total_ms": 10.18
     },
     {
       "workload": "5_llm_inference",
@@ -704,8 +876,8 @@
       "page_faults": 240,
       "evictions": 216,
       "migration_mib": 28.5,
-      "sched_overhead_ms": 1.592,
-      "est_total_ms": 15.51
+      "sched_overhead_ms": 1.525,
+      "est_total_ms": 15.44
     },
     {
       "workload": "5_llm_inference",
@@ -715,8 +887,8 @@
       "page_faults": 169,
       "evictions": 145,
       "migration_mib": 19.62,
-      "sched_overhead_ms": 1.22,
-      "est_total_ms": 10.8
+      "sched_overhead_ms": 1.15,
+      "est_total_ms": 10.73
     },
     {
       "workload": "5_llm_inference",
@@ -726,8 +898,8 @@
       "page_faults": 160,
       "evictions": 136,
       "migration_mib": 18.5,
-      "sched_overhead_ms": 2.014,
-      "est_total_ms": 11.05
+      "sched_overhead_ms": 1.895,
+      "est_total_ms": 10.93
     },
     {
       "workload": "6_mixed_train_infer",
@@ -737,8 +909,8 @@
       "page_faults": 389,
       "evictions": 365,
       "migration_mib": 47.12,
-      "sched_overhead_ms": 2.913,
-      "est_total_ms": 25.92
+      "sched_overhead_ms": 2.789,
+      "est_total_ms": 25.8
     },
     {
       "workload": "6_mixed_train_infer",
@@ -748,8 +920,8 @@
       "page_faults": 429,
       "evictions": 405,
       "migration_mib": 52.12,
-      "sched_overhead_ms": 3.357,
-      "est_total_ms": 28.81
+      "sched_overhead_ms": 3.278,
+      "est_total_ms": 28.73
     },
     {
       "workload": "6_mixed_train_infer",
@@ -759,8 +931,8 @@
       "page_faults": 398,
       "evictions": 374,
       "migration_mib": 48.25,
-      "sched_overhead_ms": 2.686,
-      "est_total_ms": 26.25
+      "sched_overhead_ms": 2.561,
+      "est_total_ms": 26.12
     },
     {
       "workload": "6_mixed_train_infer",
@@ -770,8 +942,8 @@
       "page_faults": 404,
       "evictions": 380,
       "migration_mib": 49.0,
-      "sched_overhead_ms": 2.93,
-      "est_total_ms": 26.86
+      "sched_overhead_ms": 2.804,
+      "est_total_ms": 26.73
     },
     {
       "workload": "6_mixed_train_infer",
@@ -781,8 +953,8 @@
       "page_faults": 345,
       "evictions": 321,
       "migration_mib": 41.62,
-      "sched_overhead_ms": 4.561,
-      "est_total_ms": 24.89
+      "sched_overhead_ms": 4.364,
+      "est_total_ms": 24.69
     }
   ]
 }

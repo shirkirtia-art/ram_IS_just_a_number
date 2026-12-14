@@ -1,8 +1,17 @@
 {
   "device": "cuda:0",
   "torch": "2.12.0+cu130",
+  "python": "3.12.3",
+  "os": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+  "timestamp_utc": "2026-12-14T17:04:13.518164+00:00",
+  "benchmark_methodology": {
+    "warmup_iters": 1,
+    "steady_state_reps": 5,
+    "statistic": "median_and_p95"
+  },
   "gpu_name": "NVIDIA GeForce RTX 2050",
   "compute_capability": "8.6",
+  "driver_version": "595.112.07",
   "total_vram_mib": 3770.6,
   "codecs": [
     {
@@ -11,10 +20,10 @@
       "orig_mib": 8.0,
       "comp_mib": 0.0,
       "ratio": 8388608.0,
-      "enc_ms": 0.6,
-      "dec_ms": 0.21,
-      "enc_gbps": 12.991,
-      "dec_gbps": 36.693,
+      "enc_ms": 0.8,
+      "dec_ms": 0.27,
+      "enc_gbps": 9.707,
+      "dec_gbps": 28.902,
       "rmse": 0.0,
       "cos_sim": 0.0
     },
@@ -24,10 +33,10 @@
       "orig_mib": 16.0,
       "comp_mib": 0.07,
       "ratio": 226.77,
-      "enc_ms": 20.0,
-      "dec_ms": 20.11,
-      "enc_gbps": 0.781,
-      "dec_gbps": 0.777,
+      "enc_ms": 31.99,
+      "dec_ms": 23.64,
+      "enc_gbps": 0.488,
+      "dec_gbps": 0.661,
       "rmse": 0.0,
       "cos_sim": 1.0
     },
@@ -37,10 +46,10 @@
       "orig_mib": 16.0,
       "comp_mib": 16.0,
       "ratio": 1.0,
-      "enc_ms": 20.66,
-      "dec_ms": 7.08,
-      "enc_gbps": 0.756,
-      "dec_gbps": 2.206,
+      "enc_ms": 29.5,
+      "dec_ms": 7.25,
+      "enc_gbps": 0.53,
+      "dec_gbps": 2.156,
       "rmse": 0.0,
       "cos_sim": 1.0
     },
@@ -50,10 +59,10 @@
       "orig_mib": 8.0,
       "comp_mib": 8.0,
       "ratio": 1.0,
-      "enc_ms": 3.78,
-      "dec_ms": 3.44,
-      "enc_gbps": 2.067,
-      "dec_gbps": 2.269,
+      "enc_ms": 5.53,
+      "dec_ms": 5.66,
+      "enc_gbps": 1.412,
+      "dec_gbps": 1.38,
       "rmse": 0.0,
       "cos_sim": 1.0
     },
@@ -63,10 +72,10 @@
       "orig_mib": 8.0,
       "comp_mib": 4.25,
       "ratio": 1.88,
-      "enc_ms": 3.9,
-      "dec_ms": 2.71,
-      "enc_gbps": 2.004,
-      "dec_gbps": 2.878,
+      "enc_ms": 4.77,
+      "dec_ms": 3.13,
+      "enc_gbps": 1.637,
+      "dec_gbps": 2.5,
       "rmse": 0.000501,
       "cos_sim": 0.999686
     },
@@ -76,10 +85,10 @@
       "orig_mib": 8.0,
       "comp_mib": 4.25,
       "ratio": 1.88,
-      "enc_ms": 4.15,
-      "dec_ms": 2.71,
-      "enc_gbps": 1.882,
-      "dec_gbps": 2.888,
+      "enc_ms": 6.7,
+      "dec_ms": 3.73,
+      "enc_gbps": 1.167,
+      "dec_gbps": 2.092,
       "rmse": 0.000119,
       "cos_sim": 0.999982
     },
@@ -89,10 +98,10 @@
       "orig_mib": 8.0,
       "comp_mib": 2.12,
       "ratio": 3.76,
-      "enc_ms": 21.68,
-      "dec_ms": 3.68,
-      "enc_gbps": 0.36,
-      "dec_gbps": 2.125,
+      "enc_ms": 22.14,
+      "dec_ms": 3.77,
+      "enc_gbps": 0.353,
+      "dec_gbps": 2.075,
       "rmse": 0.00184,
       "cos_sim": 0.995768
     },
@@ -102,10 +111,10 @@
       "orig_mib": 4.0,
       "comp_mib": 4.0,
       "ratio": 1.0,
-      "enc_ms": 1.96,
-      "dec_ms": 1.6,
-      "enc_gbps": 1.991,
-      "dec_gbps": 2.435,
+      "enc_ms": 4.07,
+      "dec_ms": 2.37,
+      "enc_gbps": 0.96,
+      "dec_gbps": 1.646,
       "rmse": 0.0,
       "cos_sim": 1.0
     },
@@ -115,26 +124,26 @@
       "orig_mib": 32.0,
       "comp_mib": -1.0,
       "ratio": -1.0,
-      "enc_ms": 3.8,
-      "dec_ms": 1.91,
-      "enc_gbps": 8.22,
-      "dec_gbps": 16.343,
+      "enc_ms": 3.87,
+      "dec_ms": 1.99,
+      "enc_gbps": 8.069,
+      "dec_gbps": 15.722,
       "rmse": 0.0,
       "cos_sim": 1.0
     }
   ],
   "tiers_and_overlap": {
     "tensor_mib": 32.0,
-    "z1_to_z3_ms": 20.67,
-    "z1_to_z3_gbps": 1.512,
-    "z3_to_z1_ms": 5.06,
-    "z3_to_z1_gbps": 6.177,
-    "z1_to_z4_ms": 88.34,
-    "z1_to_z4_gbps": 0.354,
-    "z4_to_z1_ms": 79.05,
-    "z4_to_z1_gbps": 0.395,
-    "stream_no_prefetch_ms": 45.8,
-    "stream_with_prefetch_ms": 25.32,
+    "z1_to_z3_ms": 20.71,
+    "z1_to_z3_gbps": 1.509,
+    "z3_to_z1_ms": 5.14,
+    "z3_to_z1_gbps": 6.081,
+    "z1_to_z4_ms": 107.77,
+    "z1_to_z4_gbps": 0.29,
+    "z4_to_z1_ms": 89.45,
+    "z4_to_z1_gbps": 0.349,
+    "stream_no_prefetch_ms": 56.67,
+    "stream_with_prefetch_ms": 34.48,
     "prefetch_stats": {
       "prefetches_issued": 10,
       "prefetch_hits": 8,
@@ -196,9 +205,17 @@
       "peak_vram_mib": 176.43,
       "host_ram_mib": 0.0,
       "comp_ratio": 1.0,
-      "step_ms": 23.15,
-      "steps_per_sec": 43.19,
-      "final_loss": 3.26071,
+      "cold_start_step_ms": 100.58,
+      "step_ms": 6.24,
+      "step_ms_stats": {
+        "median": 6.244,
+        "p95": 6.584,
+        "std": 0.138,
+        "min": 6.226,
+        "max": 6.584
+      },
+      "steps_per_sec": 160.15,
+      "final_loss": 3.20586,
       "loss_diff": 0.0,
       "max_param_diff": 0.0
     },
@@ -208,11 +225,19 @@
       "peak_vram_mib": 199.05,
       "host_ram_mib": 0.0,
       "comp_ratio": 1.0,
-      "step_ms": 14.24,
-      "steps_per_sec": 70.2,
-      "final_loss": 3.26071,
+      "cold_start_step_ms": 14.53,
+      "step_ms": 13.47,
+      "step_ms_stats": {
+        "median": 13.475,
+        "p95": 14.119,
+        "std": 0.283,
+        "min": 13.34,
+        "max": 14.119
+      },
+      "steps_per_sec": 74.21,
+      "final_loss": 3.20586,
       "loss_diff": 0.0,
-      "max_param_diff": 1.9e-06
+      "max_param_diff": 2.9e-06
     },
     {
       "config": "C. libvramx + Adaptive Lossless",
@@ -220,11 +245,19 @@
       "peak_vram_mib": 199.05,
       "host_ram_mib": 45.19,
       "comp_ratio": 1.0,
-      "step_ms": 42.9,
-      "steps_per_sec": 23.31,
-      "final_loss": 3.26071,
+      "cold_start_step_ms": 93.74,
+      "step_ms": 29.86,
+      "step_ms_stats": {
+        "median": 29.864,
+        "p95": 54.379,
+        "std": 9.836,
+        "min": 29.522,
+        "max": 54.379
+      },
+      "steps_per_sec": 33.49,
+      "final_loss": 3.20586,
       "loss_diff": 0.0,
-      "max_param_diff": 1.5e-06
+      "max_param_diff": 4e-07
     },
     {
       "config": "D. libvramx + AI Quantization",
@@ -232,11 +265,19 @@
       "peak_vram_mib": 160.74,
       "host_ram_mib": 11.3,
       "comp_ratio": 4.0,
-      "step_ms": 30.45,
-      "steps_per_sec": 32.84,
-      "final_loss": 3.25938,
-      "loss_diff": 0.0013251,
-      "max_param_diff": 0.0222328
+      "cold_start_step_ms": 41.88,
+      "step_ms": 24.87,
+      "step_ms_stats": {
+        "median": 24.866,
+        "p95": 31.066,
+        "std": 2.536,
+        "min": 24.19,
+        "max": 31.066
+      },
+      "steps_per_sec": 40.22,
+      "final_loss": 3.19219,
+      "loss_diff": 0.0136719,
+      "max_param_diff": 0.0227519
     },
     {
       "config": "E. Complete VRAMX-AI",
@@ -244,23 +285,45 @@
       "peak_vram_mib": 156.26,
       "host_ram_mib": 45.19,
       "comp_ratio": 1.0,
-      "step_ms": 29.71,
-      "steps_per_sec": 33.65,
-      "final_loss": 3.26071,
+      "cold_start_step_ms": 33.39,
+      "step_ms": 31.1,
+      "step_ms_stats": {
+        "median": 31.099,
+        "p95": 32.516,
+        "std": 0.828,
+        "min": 29.977,
+        "max": 32.516
+      },
+      "steps_per_sec": 32.16,
+      "final_loss": 3.20586,
       "loss_diff": 0.0,
-      "max_param_diff": 1.5e-06
+      "max_param_diff": 4e-07
     }
   ],
   "inference_comparison": [
     {
       "config": "A. Native PyTorch",
       "context_tokens": 288,
-      "first_token_ms": 13.42,
-      "decode_tok_s": 695.1,
+      "first_token_ms": 3.09,
+      "first_token_ms_stats": {
+        "median": 3.092,
+        "p95": 3.13,
+        "std": 0.024,
+        "min": 3.059,
+        "max": 3.13
+      },
+      "decode_tok_s": 892.1,
+      "decode_tok_s_stats": {
+        "median": 892.076,
+        "p95": 919.3,
+        "std": 76.779,
+        "min": 713.137,
+        "max": 919.3
+      },
       "kv_logical_mib": 1.688,
       "kv_physical_mib": 1.688,
       "kv_comp_ratio": 1.0,
-      "peak_vram_mib": 60.16,
+      "peak_vram_mib": 60.54,
       "note": "lossless",
       "kv_rmse": 0.0,
       "kv_cos_sim": 1.0,
@@ -269,8 +332,22 @@
     {
       "config": "B. Existing libvramx",
       "context_tokens": 288,
-      "first_token_ms": 4.96,
-      "decode_tok_s": 404.2,
+      "first_token_ms": 4.46,
+      "first_token_ms_stats": {
+        "median": 4.464,
+        "p95": 4.526,
+        "std": 0.299,
+        "min": 3.778,
+        "max": 4.526
+      },
+      "decode_tok_s": 416.2,
+      "decode_tok_s_stats": {
+        "median": 416.227,
+        "p95": 422.481,
+        "std": 10.541,
+        "min": 394.917,
+        "max": 422.481
+      },
       "kv_logical_mib": 1.688,
       "kv_physical_mib": 1.688,
       "kv_comp_ratio": 1.0,
@@ -283,8 +360,22 @@
     {
       "config": "C. libvramx + Adaptive Lossless",
       "context_tokens": 288,
-      "first_token_ms": 19.38,
-      "decode_tok_s": 438.0,
+      "first_token_ms": 18.08,
+      "first_token_ms_stats": {
+        "median": 18.083,
+        "p95": 21.383,
+        "std": 1.685,
+        "min": 16.899,
+        "max": 21.383
+      },
+      "decode_tok_s": 449.1,
+      "decode_tok_s_stats": {
+        "median": 449.14,
+        "p95": 461.279,
+        "std": 20.645,
+        "min": 412.606,
+        "max": 461.279
+      },
       "kv_logical_mib": 1.688,
       "kv_physical_mib": 1.688,
       "kv_comp_ratio": 1.0,
@@ -297,8 +388,22 @@
     {
       "config": "D. libvramx + AI Quantization",
       "context_tokens": 288,
-      "first_token_ms": 30.71,
-      "decode_tok_s": 247.8,
+      "first_token_ms": 31.7,
+      "first_token_ms_stats": {
+        "median": 31.705,
+        "p95": 33.637,
+        "std": 1.245,
+        "min": 30.447,
+        "max": 33.637
+      },
+      "decode_tok_s": 212.5,
+      "decode_tok_s_stats": {
+        "median": 212.466,
+        "p95": 215.663,
+        "std": 12.092,
+        "min": 185.235,
+        "max": 215.663
+      },
       "kv_logical_mib": 1.688,
       "kv_physical_mib": 0.563,
       "kv_comp_ratio": 3.0,
@@ -311,8 +416,22 @@
     {
       "config": "E. Complete VRAMX-AI",
       "context_tokens": 288,
-      "first_token_ms": 29.41,
-      "decode_tok_s": 242.0,
+      "first_token_ms": 27.68,
+      "first_token_ms_stats": {
+        "median": 27.682,
+        "p95": 38.859,
+        "std": 4.399,
+        "min": 27.586,
+        "max": 38.859
+      },
+      "decode_tok_s": 256.3,
+      "decode_tok_s_stats": {
+        "median": 256.327,
+        "p95": 264.243,
+        "std": 4.148,
+        "min": 253.553,
+        "max": 264.243
+      },
       "kv_logical_mib": 1.688,
       "kv_physical_mib": 0.563,
       "kv_comp_ratio": 3.0,
@@ -334,6 +453,6 @@
     "zone2_gpu_mib": 64.0,
     "zone3_host_mib": 288.0,
     "zone4_ssd_mib": 0.0,
-    "elapsed_ms": 496.25
+    "elapsed_ms": 501.9
   }
 }

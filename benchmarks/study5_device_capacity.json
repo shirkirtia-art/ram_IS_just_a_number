@@ -1,0 +1,91 @@
+{
+  "cuda_available": true,
+  "gpu_count": 1,
+  "devices": [
+    "NVIDIA GeForce RTX 2050"
+  ],
+  "multi_gpu_cross_device_status": "NOT_TESTED: Host has 1 CUDA GPU; multi-GPU tests implemented & skipped cleanly via @unittest.skipUnless(device_count >= 2).",
+  "cpu_fallback_validation": {
+    "status": "VERIFIED",
+    "device": "cpu",
+    "loss": 2.94067,
+    "kv_exact": true
+  },
+  "vram_capacity_sweep": [
+    {
+      "simulated_vram_tier_budget_mib": 8,
+      "z1_budget_mib": 4.0,
+      "z2_budget_mib": 4.0,
+      "peak_torch_vram_mib": 27.02,
+      "zone_used_mib": {
+        "zone1_hot_gpu": 0.5,
+        "zone2_compressed_gpu": 1.0,
+        "zone3_host_ram": 0.0,
+        "zone4_ssd": 0.0
+      },
+      "demotions": 32,
+      "evictions": 0,
+      "status": "VERIFIED"
+    },
+    {
+      "simulated_vram_tier_budget_mib": 32,
+      "z1_budget_mib": 8.0,
+      "z2_budget_mib": 16.0,
+      "peak_torch_vram_mib": 30.91,
+      "zone_used_mib": {
+        "zone1_hot_gpu": 0.5,
+        "zone2_compressed_gpu": 1.0,
+        "zone3_host_ram": 0.0,
+        "zone4_ssd": 0.0
+      },
+      "demotions": 32,
+      "evictions": 0,
+      "status": "VERIFIED"
+    },
+    {
+      "simulated_vram_tier_budget_mib": 128,
+      "z1_budget_mib": 32.0,
+      "z2_budget_mib": 64.0,
+      "peak_torch_vram_mib": 30.91,
+      "zone_used_mib": {
+        "zone1_hot_gpu": 0.5,
+        "zone2_compressed_gpu": 1.0,
+        "zone3_host_ram": 0.0,
+        "zone4_ssd": 0.0
+      },
+      "demotions": 32,
+      "evictions": 0,
+      "status": "VERIFIED"
+    },
+    {
+      "simulated_vram_tier_budget_mib": 512,
+      "z1_budget_mib": 128.0,
+      "z2_budget_mib": 256.0,
+      "peak_torch_vram_mib": 30.91,
+      "zone_used_mib": {
+        "zone1_hot_gpu": 0.5,
+        "zone2_compressed_gpu": 1.0,
+        "zone3_host_ram": 0.0,
+        "zone4_ssd": 0.0
+      },
+      "demotions": 32,
+      "evictions": 0,
+      "status": "VERIFIED"
+    },
+    {
+      "simulated_vram_tier_budget_mib": 2048,
+      "z1_budget_mib": 512.0,
+      "z2_budget_mib": 1024.0,
+      "peak_torch_vram_mib": 30.91,
+      "zone_used_mib": {
+        "zone1_hot_gpu": 0.5,
+        "zone2_compressed_gpu": 1.0,
+        "zone3_host_ram": 0.0,
+        "zone4_ssd": 0.0
+      },
+      "demotions": 32,
+      "evictions": 0,
+      "status": "VERIFIED"
+    }
+  ]
+}
