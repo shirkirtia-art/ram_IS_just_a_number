@@ -35,6 +35,35 @@ class PrecisionPolicy(str, Enum):
     NF4_GROUPED = "nf4_grouped"
 
 
+def is_safe_strided_layout(shape: Tuple[int, ...], stride: Tuple[int, ...]) -> bool:
+    """Return True if (shape, stride) is a dense non-overlapping layout safe to reconstruct via empty_strided."""
+    if len(shape) != len(stride) or not shape:
+        return False
+    numel = 1
+    dims = []
+    for sz, st in zip(shape, stride):
+        sz_i, st_i = int(sz), int(st)
+        if sz_i == 0:
+            return False
+        numel *= sz_i
+        if sz_i > 1:
+            if st_i <= 0:
+                return False
+            dims.append((st_i, sz_i))
+    if not dims:
+        return True
+    dims.sort(key=lambda x: x[0])
+    expected_min_stride = 1
+    max_offset = 0
+    for st_i, sz_i in dims:
+        if st_i < expected_min_stride:
+            return False
+        expected_min_stride = st_i * sz_i
+        max_offset += st_i * (sz_i - 1)
+    # Disallow sparse huge strides (> 2x logical numel span)
+    return max_offset < max(numel * 2, numel + 16)
+
+
 @dataclass
 class TensorMetadata:
     """AI-specific tensor descriptor guiding tier placement, codecs, and eviction."""
@@ -44,6 +73,7 @@ class TensorMetadata:
     precision_policy: PrecisionPolicy = PrecisionPolicy.LOSSLESS_STRICT
     dtype_str: str = "float32"
     shape: Tuple[int, ...] = ()
+    orig_stride: Optional[Tuple[int, ...]] = None
     name: str = ""
     layer_idx: int = -1
     access_freq: int = 1

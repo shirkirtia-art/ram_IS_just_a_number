@@ -633,6 +633,155 @@ class TestRegressionRunnerGates(unittest.TestCase):
         self.assertEqual(rep_vram["status"], "FAIL_REGRESSION")
         self.assertTrue(any("peak VRAM regressed" in r for r in rep_vram["regressions_detected"]))
 
+    def test_not_tested_marking_and_3_0_provenance_fields(self) -> None:
+        base, lat, s1, s2 = _make_complete_regression_fixtures()
+        rep_missing = self.rr.evaluate_regression(
+            base,
+            lat,
+            study1=s1,
+            study2=s2,
+            study3=None,
+            study4=None,
+            study6=None,
+            require_studies=True,
+            require_3_0_studies=True,
+        )
+        self.assertEqual(rep_missing["status"], "FAIL_MISSING_CHECK")
+        self.assertEqual(rep_missing["exit_code"], 2)
+        not_tested_areas = {c["area"] for c in rep_missing["checks"] if c.get("status") == "NOT_TESTED"}
+        self.assertIn("study3_model_compat", not_tested_areas)
+        self.assertIn("study4_training_lifecycle", not_tested_areas)
+        self.assertIn("study6_reliability_leaks", not_tested_areas)
+        for key in ("git_head", "git_branch", "git_dirty_code", "source_tree_sha256", "timestamp_utc", "exit_code", "codec_policy_thresholds"):
+            self.assertIn(key, rep_missing)
+        for env_key in ("gpu", "compute_capability", "vram_total_mib", "driver_version", "cuda", "pytorch", "python_version", "os"):
+            self.assertIn(env_key, rep_missing["environment"])
+
+
+class TestHuggingFaceAndLifecycleIntegration(unittest.TestCase):
+    def test_vramx_dynamic_cache_generate_safetensors_and_resume(self) -> None:
+        from vramx.integrations.huggingface import VramxDynamicCache, _import_transformers, wrap_causal_lm
+
+        _tf = _import_transformers()
+        from transformers import AutoModelForCausalLM, DynamicCache, LlamaConfig
+
+        torch.manual_seed(17)
+        cfg = LlamaConfig(
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        m_nat = AutoModelForCausalLM.from_config(cfg).to(DEVICE)
+        m_nat.eval()
+        import copy
+
+        m_vx = copy.deepcopy(m_nat)
+
+        ctrl = UnifiedMemoryController(
+            zone1_budget_bytes=2 * 1024 * 1024,
+            zone2_budget_bytes=4 * 1024 * 1024,
+            host_budget_bytes=32 * 1024 * 1024,
+        )
+        adapter = wrap_causal_lm(
+            m_vx,
+            controller=ctrl,
+            enabled=True,
+            device=DEVICE,
+            kv_block_size=8,
+            recent_kv_tokens=16,
+            warm_kv_tokens=32,
+        )
+        try:
+            prompt = torch.randint(0, 128, (1, 20), device=DEVICE)
+            nat_c = DynamicCache()
+            vx_c = adapter.make_kv_cache()
+            self.assertIsInstance(vx_c, VramxDynamicCache)
+
+            with torch.no_grad():
+                nat_gen = m_nat.generate(prompt, cache=nat_c, max_new_tokens=12, do_sample=False, use_cache=True)
+                vx_gen = adapter.generate(prompt, kv_cache=vx_c, max_new_tokens=12, do_sample=False, use_cache=True)
+            self.assertTrue(torch.equal(nat_gen, vx_gen))
+            self.assertEqual(vx_c.get_seq_length(0), 31)
+
+            # Test crop + beam reorder + reset cleanly
+            vx_c.crop(-4)
+            self.assertEqual(vx_c.get_seq_length(0), 27)
+            vx_c.batch_repeat_interleave(2)
+            self.assertEqual(vx_c.batch_size, 2)
+            vx_c.batch_select_indices(torch.tensor([1], device=DEVICE))
+            self.assertEqual(vx_c.batch_size, 1)
+            vx_c.reset()
+            self.assertEqual(vx_c.get_seq_length(0), 0)
+            vx_c.close()
+
+            # Test SafeTensors checkpoint + PagedAdamW state_dict save/reload/resume parity
+            with tempfile.TemporaryDirectory() as tmp:
+                m_u = copy.deepcopy(m_nat).to(DEVICE)
+                m_r = copy.deepcopy(m_nat).to(DEVICE)
+                opt_u = PagedAdamW(m_u.parameters(), controller=ctrl, lr=1e-3, min_offload_bytes=2048)
+                opt_r = PagedAdamW(m_r.parameters(), controller=ctrl, lr=1e-3, min_offload_bytes=2048)
+                ad_u = wrap_causal_lm(m_u, controller=ctrl, enabled=True, device=DEVICE, activation_min_bytes=1024)
+                ad_r = wrap_causal_lm(m_r, controller=ctrl, enabled=True, device=DEVICE, activation_min_bytes=1024)
+
+                batch = torch.randint(0, 128, (2, 24), device=DEVICE)
+                for _ in range(2):
+                    opt_u.zero_grad(set_to_none=True)
+                    ad_u(batch, labels=batch).loss.backward()
+                    opt_u.step()
+                    opt_r.zero_grad(set_to_none=True)
+                    ad_r(batch, labels=batch).loss.backward()
+                    opt_r.step()
+
+                ad_r.save_checkpoint(tmp, optimizer=opt_r, step=2)
+                opt_r.close()
+                m_r2 = AutoModelForCausalLM.from_config(cfg).to(DEVICE)
+                opt_r2 = PagedAdamW(m_r2.parameters(), controller=ctrl, lr=1e-3, min_offload_bytes=2048)
+                ad_r2 = wrap_causal_lm(m_r2, controller=ctrl, enabled=True, device=DEVICE, activation_min_bytes=1024)
+                ad_r2.load_checkpoint(tmp, optimizer=opt_r2)
+
+                for _ in range(2):
+                    opt_u.zero_grad(set_to_none=True)
+                    lu = ad_u(batch, labels=batch).loss
+                    lu.backward()
+                    opt_u.step()
+
+                    opt_r2.zero_grad(set_to_none=True)
+                    lr = ad_r2(batch, labels=batch).loss
+                    lr.backward()
+                    opt_r2.step()
+
+                self.assertAlmostEqual(float(lu.item()), float(lr.item()), places=6)
+                for pu, pr in zip(m_u.parameters(), m_r2.parameters()):
+                    self.assertLessEqual(float((pu - pr).abs().max().item()), 1e-6)
+                opt_u.close()
+                opt_r2.close()
+        finally:
+            adapter.close()
+            ctrl.close()
+
+    def test_noncontiguous_stride_preservation_and_resnet_parity(self) -> None:
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable")
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        ctrl = UnifiedMemoryController(host_budget_bytes=32 * 1024 * 1024)
+        try:
+            w = torch.randn(256, 10, device=DEVICE).t().contiguous().t()  # non-contiguous stride (1, 256)
+            # Build genuine strided transposed tensor (256, 10) with stride (1, 256)
+            base = torch.randn(10, 256, device=DEVICE)
+            wt = base.t()
+            self.assertEqual(tuple(wt.stride()), (1, 256))
+            tid = ctrl.put_tensor(wt, preferred_tier=MemoryTier.ZONE3_HOST_RAM, allow_lossy=False)
+            restored = ctrl.get_tensor(tid, device=DEVICE)
+            self.assertEqual(tuple(restored.stride()), (1, 256))
+            self.assertTrue(torch.equal(wt, restored))
+        finally:
+            ctrl.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

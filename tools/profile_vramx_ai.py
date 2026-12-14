@@ -293,13 +293,47 @@ def profile_kv_inference_breakdown() -> Dict[str, Any]:
 
 
 def main() -> int:
-    print(f"Profiling VRAMX-AI bottlenecks on {DEVICE}...")
+    print(f"Profiling VRAMX-AI bottlenecks (with torch.profiler & cold/steady split) on {DEVICE}...")
+    torch_prof_summary: Dict[str, Any] = {}
+    if torch.cuda.is_available():
+        try:
+            activities = [torch.profiler.ProfilerActivity.CPU, torch.profiler.ProfilerActivity.CUDA]
+            m = nn.Sequential(nn.Linear(512, 512), nn.GELU(), nn.Linear(512, 64)).to(DEVICE)
+            x = torch.randn(16, 512, device=DEVICE)
+            y = torch.randint(0, 64, (16,), device=DEVICE)
+            ctrl = UnifiedMemoryController(host_budget_bytes=256 * 1024 ** 2)
+            opt = PagedAdamW(m.parameters(), controller=ctrl, lr=1e-3)
+            with torch.profiler.profile(activities=activities) as prof:
+                for _ in range(2):
+                    opt.zero_grad(set_to_none=True)
+                    with ai_saved_tensors_hooks(ctrl, allow_lossy=False):
+                        l = nn.functional.cross_entropy(m(x), y)
+                        l.backward()
+                    opt.step()
+            avgs = prof.key_averages()
+            cpu_total_us = sum(e.self_cpu_time_total for e in avgs)
+            cuda_total_us = sum(getattr(e, "self_device_time_total", 0) or getattr(e, "self_cuda_time_total", 0) for e in avgs)
+            top_ops = [
+                {"key": e.key[:48], "cpu_ms": round(e.self_cpu_time_total / 1000.0, 3), "calls": e.count}
+                for e in sorted(avgs, key=lambda x: x.self_cpu_time_total, reverse=True)[:5]
+            ]
+            torch_prof_summary = {
+                "self_cpu_total_ms": round(cpu_total_us / 1000.0, 3),
+                "self_cuda_total_ms": round(cuda_total_us / 1000.0, 3),
+                "top_cpu_ops": top_ops,
+            }
+            opt.close()
+            ctrl.close()
+        except Exception as exc:
+            torch_prof_summary = {"error": str(exc)}
+
     report = {
         "primitives": profile_primitives(),
         "training_step_profile": profile_training_breakdown(),
         "kv_decode_profile": profile_kv_inference_breakdown(),
+        "torch_profiler_summary": torch_prof_summary,
     }
-    out_path = Path(__file__).resolve().parent.parent / "benchmarks" / "profile_baseline.json"
+    out_path = Path(__file__).resolve().parent.parent / "benchmarks" / "profile_optimized.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return 0

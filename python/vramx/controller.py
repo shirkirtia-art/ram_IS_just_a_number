@@ -13,8 +13,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 
-from .codecs import CodecId, CodecPolicyEngine, CompressedBlob, analyze_tensor
-from .metadata import MemoryTier, PrecisionPolicy, TensorMetadata, TensorRole, default_metadata_for_role
+from .codecs import CodecId, CodecPolicyEngine, CompressedBlob, analyze_tensor, restore_tensor_stride
+from .metadata import (
+    MemoryTier,
+    PrecisionPolicy,
+    TensorMetadata,
+    TensorRole,
+    default_metadata_for_role,
+    is_safe_strided_layout,
+)
 from .quantization import (
     QuantMetadata,
     QuantizedTensor,
@@ -110,6 +117,7 @@ class TensorRecord:
     d2h_event: Optional[Any] = None
     h2d_event: Optional[Any] = None
     disk_entry: Optional[_DiskEntry] = None
+    orig_stride: Optional[Tuple[int, ...]] = None
 
 
 class Zone4DiskStore:
@@ -129,6 +137,8 @@ class Zone4DiskStore:
         self.read_bytes = 0
         self.write_ops = 0
         self.read_ops = 0
+        self.io_errors = 0
+        self.corrupt_reads = 0
         self._lock = threading.Lock()
 
     def write_blob(self, blob: CompressedBlob) -> _DiskEntry:
@@ -136,6 +146,7 @@ class Zone4DiskStore:
             "v": blob.version,
             "c": int(blob.codec_id),
             "s": list(blob.orig_shape),
+            "os": list(blob.orig_stride) if blob.orig_stride else None,
             "d": blob.orig_dtype,
             "ob": blob.original_bytes,
             "cb": blob.compressed_bytes,
@@ -156,8 +167,18 @@ class Zone4DiskStore:
         with self._lock:
             off = self._alloc_extent_locked(need)
             if off < 0:
+                self.io_errors += 1
                 raise MemoryError(f"Zone 4 SSD capacity exhausted ({self.used_bytes}/{self.max_bytes} B)")
-            self._pwrite_all(off, frame)
+            try:
+                self._pwrite_all(off, frame)
+            except Exception:
+                # Roll back tentatatively claimed extent on interrupted write / ENOSPC
+                self.io_errors += 1
+                if off + need == self._next_offset:
+                    self._next_offset = off
+                else:
+                    self._free_extents.append((off, need))
+                raise
             self.used_bytes += need
             self.peak_used_bytes = max(self.peak_used_bytes, self.used_bytes)
             self.write_bytes += need
@@ -166,14 +187,20 @@ class Zone4DiskStore:
 
     def read_frame(self, entry: _DiskEntry) -> CompressedBlob:
         with self._lock:
-            raw = self._pread_all(entry.offset, entry.total_len)
+            try:
+                raw = self._pread_all(entry.offset, entry.total_len)
+            except Exception:
+                self.io_errors += 1
+                raise
             self.read_bytes += len(raw)
             self.read_ops += 1
 
         if len(raw) < 20:
+            self.corrupt_reads += 1
             raise RuntimeError("Zone 4 SSD corrupt frame header")
         magic, hdr_len, pay_len, sc_len, expected_crc = struct.unpack("<4sIIII", raw[:20])
         if magic != _DISK_MAGIC:
+            self.corrupt_reads += 1
             raise RuntimeError("Zone 4 SSD bad frame magic")
         pos = 20
         hdr_json = raw[pos : pos + hdr_len]
@@ -183,6 +210,7 @@ class Zone4DiskStore:
         scales = raw[pos : pos + sc_len]
         actual_crc = zlib.crc32(hdr_json + payload + scales) & 0xFFFFFFFF
         if actual_crc != expected_crc:
+            self.corrupt_reads += 1
             raise RuntimeError(f"Zone 4 SSD CRC mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}")
 
         d = json.loads(hdr_json.decode("utf-8"))
@@ -201,6 +229,7 @@ class Zone4DiskStore:
             quant_meta=q_meta,
             checksum_crc32=None,
             role_tag=str(d["rt"]),
+            orig_stride=tuple(int(x) for x in d["os"]) if d.get("os") else None,
         )
 
     def free_entry(self, entry: _DiskEntry) -> None:
@@ -294,11 +323,13 @@ class UnifiedMemoryController:
         self._records: Dict[int, TensorRecord] = {}
         self._next_id = 1
         self._lock = threading.Lock()
+        self._prefetch_streams: Dict[int, Any] = {}
+        self._d2h_streams: Dict[int, Any] = {}
         self._prefetch_stream: Optional[torch.cuda.Stream] = (
-            torch.cuda.Stream(device=self.device_id) if torch.cuda.is_available() else None
+            self._get_prefetch_stream(f"cuda:{self.device_id}") if torch.cuda.is_available() else None
         )
         self._d2h_stream: Optional[torch.cuda.Stream] = (
-            torch.cuda.Stream(device=self.device_id) if torch.cuda.is_available() else None
+            self._get_d2h_stream(f"cuda:{self.device_id}") if torch.cuda.is_available() else None
         )
         self.pinned_pool = PinnedHostPool(max_cached_bytes=min(host_budget_bytes, 512 * (1024 ** 2)))
         self._prefetched_ready: Dict[int, torch.Tensor] = {}
@@ -307,6 +338,43 @@ class UnifiedMemoryController:
         self.d2h_bytes = 0
         self.promotions = 0
         self.demotions = 0
+        self.migration_failures = 0
+        self.rollbacks = 0
+
+    @staticmethod
+    def _parse_device_index(dev_str: str, fallback: int = 0) -> Optional[int]:
+        if not dev_str or dev_str == "cpu" or "cuda" not in dev_str:
+            return None
+        if ":" in dev_str:
+            try:
+                return int(dev_str.split(":", 1)[1])
+            except ValueError:
+                return fallback
+        return fallback
+
+    def _get_prefetch_stream(self, dev_str: str) -> Optional[torch.cuda.Stream]:
+        if not torch.cuda.is_available():
+            return None
+        idx = self._parse_device_index(dev_str, self.device_id)
+        if idx is None or idx >= torch.cuda.device_count():
+            return None
+        st = self._prefetch_streams.get(idx)
+        if st is None:
+            st = torch.cuda.Stream(device=idx)
+            self._prefetch_streams[idx] = st
+        return st
+
+    def _get_d2h_stream(self, dev_str: str) -> Optional[torch.cuda.Stream]:
+        if not torch.cuda.is_available():
+            return None
+        idx = self._parse_device_index(dev_str, self.device_id)
+        if idx is None or idx >= torch.cuda.device_count():
+            return None
+        st = self._d2h_streams.get(idx)
+        if st is None:
+            st = torch.cuda.Stream(device=idx)
+            self._d2h_streams[idx] = st
+        return st
 
     def pressure(self, tier: MemoryTier) -> float:
         budget = max(1, self.zone_budgets[tier])
@@ -324,10 +392,18 @@ class UnifiedMemoryController:
     ) -> int:
         dt_str = str(tensor.dtype).replace("torch.", "")
         shape = tuple(int(s) for s in tensor.shape)
+        raw_stride = tuple(int(s) for s in tensor.stride())
+        orig_stride = (
+            raw_stride
+            if (not tensor.is_contiguous() and is_safe_strided_layout(shape, raw_stride))
+            else None
+        )
         if metadata is None:
             metadata = default_metadata_for_role(
                 role, shape=shape, dtype_str=dt_str, allow_lossy=allow_lossy
             )
+        if metadata.orig_stride is None and orig_stride is not None:
+            metadata.orig_stride = orig_stride
         logical_bytes = int(tensor.numel() * tensor.element_size())
 
         tid = self._next_id
@@ -367,9 +443,12 @@ class UnifiedMemoryController:
         if tensor_id in self._prefetched_ready:
             out = self._prefetched_ready.pop(tensor_id)
             if self._prefetch_stream is not None and out.is_cuda:
+                st = self._get_prefetch_stream(str(out.device)) or self._prefetch_stream
                 cur_st = torch.cuda.current_stream(out.device)
-                cur_st.wait_stream(self._prefetch_stream)
+                cur_st.wait_stream(st)
                 out.record_stream(cur_st)
+            if target_dev and str(out.device) != target_dev:
+                out = out.to(target_dev)
             if promote_to_zone1 and rec.tier != MemoryTier.ZONE1_HOT_GPU:
                 self._promote_record_to_zone1(rec, out)
             self._schedule_prefetch_list(preds)
@@ -399,10 +478,16 @@ class UnifiedMemoryController:
                 tensor = self._materialize_record(rec, rec.device_str)
         else:
             tensor = self._materialize_record(rec, rec.device_str)
+        # Transactional tier transition: stage destination BEFORE releasing source payload
+        try:
+            new_rec = self._store_in_tier(tensor_id, tensor, rec.metadata, target_tier)
+        except Exception:
+            self.migration_failures += 1
+            self.rollbacks += 1
+            raise
         self._release_storage_payload(rec)
         self.zone_used[src_tier] = max(0, self.zone_used[src_tier] - rec.physical_bytes)
 
-        new_rec = self._store_in_tier(tensor_id, tensor, rec.metadata, target_tier)
         self._records[tensor_id] = new_rec
         self.zone_used[new_rec.tier] += new_rec.physical_bytes
         self.scheduler.update_tier(tensor_id, new_rec.tier, new_rec.physical_bytes)
@@ -465,9 +550,14 @@ class UnifiedMemoryController:
 
         src_tier = rec.tier
         old_phys = rec.physical_bytes
+        try:
+            new_rec = self._store_in_tier(tensor_id, tensor, rec.metadata, src_tier, compute_event=compute_event)
+        except Exception:
+            self.migration_failures += 1
+            self.rollbacks += 1
+            raise
         self._release_storage_payload(rec)
         self.zone_used[src_tier] = max(0, self.zone_used[src_tier] - old_phys)
-        new_rec = self._store_in_tier(tensor_id, tensor, rec.metadata, src_tier, compute_event=compute_event)
         self._records[tensor_id] = new_rec
         self.zone_used[new_rec.tier] += new_rec.physical_bytes
         self.scheduler.update_tier(tensor_id, new_rec.tier, new_rec.physical_bytes)
@@ -500,8 +590,9 @@ class UnifiedMemoryController:
         if tensor_id in self._prefetched_ready:
             return
         self.prefetch_scheduler.mark_prefetched(tensor_id)
-        if self._prefetch_stream is not None and "cuda" in rec.device_str:
-            with torch.cuda.stream(self._prefetch_stream):
+        pf_stream = self._get_prefetch_stream(rec.device_str)
+        if pf_stream is not None and "cuda" in rec.device_str:
+            with torch.cuda.stream(pf_stream):
                 t = self._materialize_record(rec, rec.device_str)
             self._prefetched_ready[tensor_id] = t
         else:
@@ -566,8 +657,14 @@ class UnifiedMemoryController:
     ) -> TensorRecord:
         dt_str = str(tensor.dtype).replace("torch.", "")
         shape = tuple(int(s) for s in tensor.shape)
+        raw_stride = tuple(int(s) for s in tensor.stride())
+        orig_stride = (
+            raw_stride
+            if (not tensor.is_contiguous() and is_safe_strided_layout(shape, raw_stride))
+            else metadata.orig_stride
+        )
         logical_bytes = int(tensor.numel() * tensor.element_size())
-        dev_str = str(tensor.device) if tensor.is_cuda else f"cuda:{self.device_id}"
+        dev_str = str(tensor.device)
 
         if tier == MemoryTier.ZONE1_HOT_GPU:
             t_gpu = tensor.detach()
@@ -585,6 +682,7 @@ class UnifiedMemoryController:
                 dtype_str=dt_str,
                 device_str=str(t_gpu.device),
                 gpu_tensor=t_gpu,
+                orig_stride=orig_stride,
             )
 
         if tier == MemoryTier.ZONE2_COMPRESSED_GPU:
@@ -644,6 +742,7 @@ class UnifiedMemoryController:
                     dtype_str=dt_str,
                     device_str=dev_str,
                     vramx_buf=vb,
+                    orig_stride=orig_stride,
                 )
 
             t_gpu = tensor.detach()
@@ -673,6 +772,7 @@ class UnifiedMemoryController:
                 dtype_str=dt_str,
                 device_str=str(t_gpu.device),
                 gpu_tensor=t_gpu,
+                orig_stride=orig_stride,
             )
 
         if tier == MemoryTier.ZONE3_HOST_RAM:
@@ -680,21 +780,22 @@ class UnifiedMemoryController:
             chosen_codec, _ = self.codec_engine.choose_codec(tensor, metadata, MemoryTier.ZONE3_HOST_RAM, tier_pressure=t_p)
             if chosen_codec == CodecId.RAW and logical_bytes > 0:
                 t0 = time.perf_counter()
-                backing = self.pinned_pool.acquire(logical_bytes, wait_on_stream=self._d2h_stream)
+                d2h_stream = self._get_d2h_stream(dev_str)
+                backing = self.pinned_pool.acquire(logical_bytes, wait_on_stream=d2h_stream)
                 host_view = backing[:logical_bytes].view(tensor.dtype).view(shape)
                 src = tensor.detach().contiguous()
                 ev = None
-                if src.is_cuda and self._d2h_stream is not None:
+                if src.is_cuda and d2h_stream is not None:
                     caller_st = torch.cuda.current_stream(src.device)
-                    src.record_stream(self._d2h_stream)
-                    with torch.cuda.stream(self._d2h_stream):
+                    src.record_stream(d2h_stream)
+                    with torch.cuda.stream(d2h_stream):
                         if compute_event is not None:
-                            self._d2h_stream.wait_event(compute_event)
+                            d2h_stream.wait_event(compute_event)
                         else:
-                            self._d2h_stream.wait_stream(caller_st)
+                            d2h_stream.wait_stream(caller_st)
                         host_view.copy_(src, non_blocking=True)
                         ev = torch.cuda.Event()
-                        ev.record(self._d2h_stream)
+                        ev.record(d2h_stream)
                     self.d2h_bytes += logical_bytes
                 else:
                     host_view.copy_(src.cpu() if src.is_cuda else src, non_blocking=False)
@@ -713,6 +814,7 @@ class UnifiedMemoryController:
                     pinned_host=host_view,
                     pinned_backing=backing,
                     d2h_event=ev,
+                    orig_stride=orig_stride,
                 )
 
             # Fast pinned host storage for quantized FP8/INT8 tensors (both qdata & scales live in pinned backing)
@@ -833,7 +935,7 @@ class UnifiedMemoryController:
 
         if rec.tier == MemoryTier.ZONE2_COMPRESSED_GPU:
             if rec.vramx_buf is not None:
-                return rec.vramx_buf.download(device=target_device)
+                return restore_tensor_stride(rec.vramx_buf.download(device=target_device), rec.orig_stride)
             if rec.gpu_quant is not None:
                 if rec.codec_id == CodecId.INT8_QUANT:
                     out = dequantize_int8(rec.gpu_quant)
@@ -841,11 +943,13 @@ class UnifiedMemoryController:
                     out = dequantize_fp8(rec.gpu_quant)
                 else:
                     out = dequantize_nf4(rec.gpu_quant)
-                return out if str(out.device) == target_device else out.to(target_device)
+                out = out if str(out.device) == target_device else out.to(target_device)
+                return restore_tensor_stride(out, rec.orig_stride)
             if rec.codec_id == CodecId.ZERO_PAGE:
                 from .codecs import _STR_TO_TORCH_DTYPE
 
-                return torch.zeros(rec.shape, dtype=_STR_TO_TORCH_DTYPE[rec.dtype_str], device=target_device)
+                out = torch.zeros(rec.shape, dtype=_STR_TO_TORCH_DTYPE[rec.dtype_str], device=target_device)
+                return restore_tensor_stride(out, rec.orig_stride)
             assert rec.gpu_tensor is not None
             return rec.gpu_tensor if str(rec.gpu_tensor.device) == target_device else rec.gpu_tensor.to(target_device)
 
@@ -882,6 +986,8 @@ class UnifiedMemoryController:
                         st.wait_event(rec.d2h_event)
                     out = torch.empty(rec.shape, dtype=rec.pinned_host.dtype, device=target_device)
                     out.copy_(rec.pinned_host, non_blocking=True)
+                    if rec.orig_stride is not None:
+                        out = restore_tensor_stride(out, rec.orig_stride)
                     h2d_ev = torch.cuda.Event()
                     h2d_ev.record(st)
                     rec.h2d_event = h2d_ev
@@ -889,7 +995,7 @@ class UnifiedMemoryController:
                 else:
                     if rec.d2h_event is not None and torch.cuda.is_available():
                         rec.d2h_event.synchronize()
-                    out = rec.pinned_host.clone()
+                    out = restore_tensor_stride(rec.pinned_host.clone(), rec.orig_stride)
                 self.codec_engine.telemetry.decompress_calls += 1
                 self.codec_engine.telemetry.decompress_ms += (time.perf_counter() - t0) * 1000.0
                 return out
@@ -953,6 +1059,10 @@ class UnifiedMemoryController:
             "ssd_write_ops": self.disk_store.write_ops,
             "ssd_read_ops": self.disk_store.read_ops,
             "ssd_peak_used_bytes": self.disk_store.peak_used_bytes,
+            "ssd_io_errors": self.disk_store.io_errors,
+            "ssd_corrupt_reads": self.disk_store.corrupt_reads,
+            "migration_failures": self.migration_failures,
+            "rollbacks": self.rollbacks,
             "eviction_policy": self.scheduler.policy.value,
             "evictions": self.scheduler.evictions,
             "ghost_promotions": self.scheduler.ghost_promotions,

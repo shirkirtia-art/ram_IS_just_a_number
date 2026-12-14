@@ -254,6 +254,151 @@ def study_kv_context_scaling() -> Dict[str, Any]:
     return {"context_scaling_rows": rows, "layer_ahead_prefetch_eval": prefetch_impact}
 
 
+def study_kv_extended_and_arch_matrix() -> Dict[str, Any]:
+    """Validate 8,192 & 12,288 long contexts plus MQA/GQA/MHA, head_dim=64/128, batch=1/4, and SSD recovery."""
+    # 1. Long contexts 8192 & 12288 tokens with unique positional embeddings
+    torch.manual_seed(17)
+    lm12k = TrainableOffloadedLM(max_len=16384).to(DEVICE)
+    lm12k.eval()
+    ext_rows: List[Dict[str, Any]] = []
+    eval_tail, gen_steps = 32, 16
+    for ctx in (8192, 12288):
+        per = 8
+        seq = (torch.arange(ctx + eval_tail + 1, dtype=torch.long) % per * 5 + 3) % 128
+        prompt_ids = seq[:ctx].unsqueeze(0).to(DEVICE)
+        cont_ids = seq[ctx : ctx + eval_tail].unsqueeze(0).to(DEVICE)
+        target_ids = seq[ctx + 1 : ctx + eval_tail + 1].unsqueeze(0).to(DEVICE)
+
+        nkv = [(None, None) for _ in lm12k.blocks]
+        _sync()
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            _ = lm12k.forward_kv(prompt_ids, 0, None, native_kv=nkv)
+            nat_logits = lm12k.forward_kv(cont_ids, ctx, None, native_kv=nkv)
+            _sync()
+            nat_ms = (time.perf_counter() - t0) * 1000.0
+            nat_kv_mib = sum(k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in nkv) / (1024 ** 2)
+            cur_tok = cont_ids[:, -1:]
+            gen_ref: List[int] = []
+            nkv_gen = [(k.clone(), v.clone()) for k, v in nkv]
+            for gs in range(gen_steps):
+                lg = lm12k.forward_kv(cur_tok, ctx + eval_tail + gs, None, native_kv=nkv_gen)
+                cur_tok = lg[:, -1:, :].argmax(dim=-1)
+                gen_ref.append(int(cur_tok.item()))
+
+        for mode_label, allow_lossy, pol, host_mb in [
+            ("vramx_lossless_ssd", False, PrecisionPolicy.LOSSLESS_STRICT, 4),
+            ("vramx_fp8_mixed_hot_warm_cold", True, PrecisionPolicy.FP8_E4M3, 4),
+        ]:
+            ctrl = UnifiedMemoryController(
+                zone1_budget_bytes=2 * 1024 ** 2,
+                zone2_budget_bytes=4 * 1024 ** 2,
+                host_budget_bytes=host_mb * 1024 ** 2,
+                ssd_budget_bytes=256 * 1024 ** 2,
+                min_ssd_bytes=4096,
+            )
+            kv = PagedKVCache(
+                len(lm12k.blocks), ctrl, block_size=128, recent_tokens=256, warm_tokens=512,
+                kv_quant_policy=pol, allow_lossy_warm_cold=allow_lossy, device=DEVICE,
+            )
+            try:
+                _sync()
+                t1 = time.perf_counter()
+                with torch.no_grad():
+                    for pos in range(0, ctx, 512):
+                        _ = lm12k.forward_kv(prompt_ids[:, pos : min(ctx, pos + 512)], pos, kv)
+                    out_logits = lm12k.forward_kv(cont_ids, ctx, kv)
+                _sync()
+                vx_ms = (time.perf_counter() - t1) * 1000.0
+                p_ref = F.softmax(nat_logits.float(), dim=-1).clamp_min(1e-8)
+                kl = float((p_ref * (torch.log(p_ref) - F.log_softmax(out_logits.float(), dim=-1))).sum(dim=-1).mean().item())
+                vloss = float(F.cross_entropy(out_logits.reshape(-1, 128), target_ids.reshape(-1)).item())
+                vppl = float(math.exp(min(20.0, vloss)))
+                nat_ppl = float(math.exp(min(20.0, float(F.cross_entropy(nat_logits.reshape(-1, 128), target_ids.reshape(-1)).item()))))
+                gen_match = 0
+                ctok = cont_ids[:, -1:]
+                with torch.no_grad():
+                    for gs in range(gen_steps):
+                        ctok = lm12k.forward_kv(ctok, ctx + eval_tail + gs, kv)[:, -1:, :].argmax(dim=-1)
+                        if int(ctok.item()) == gen_ref[gs]:
+                            gen_match += 1
+                st = ctrl.stats()
+                phys_mib = st["physical_bytes"] / (1024 ** 2)
+                ext_rows.append({
+                    "context": ctx,
+                    "mode": mode_label,
+                    "native_ms": round(nat_ms, 2),
+                    "vramx_ms": round(vx_ms, 2),
+                    "logical_kv_mib": round(nat_kv_mib, 3),
+                    "physical_kv_mib": round(phys_mib, 3),
+                    "ratio": round(nat_kv_mib / max(1e-6, phys_mib), 2),
+                    "ssd_write_kib": round(st["ssd_write_bytes"] / 1024.0, 1),
+                    "ssd_read_kib": round(st["ssd_read_bytes"] / 1024.0, 1),
+                    "logit_kl": round(kl, 6),
+                    "nat_ppl": round(nat_ppl, 3),
+                    "vramx_ppl": round(vppl, 3),
+                    "gen_token_match": f"{gen_match}/{gen_steps}",
+                    "tiers": kv.tier_breakdown(),
+                })
+            finally:
+                kv.close()
+                ctrl.close()
+
+    # 2. Attention architecture & shape matrix: MQA, GQA, MHA, head_dim=64/128, batch=1/4, SSD-backed causal equivalence
+    arch_rows: List[Dict[str, Any]] = []
+    for name, bsz, q_heads, kv_heads, head_dim, seq_len in [
+        ("MQA_b1_hd64", 1, 8, 1, 64, 512),
+        ("GQA_b4_hd128", 4, 16, 4, 128, 512),
+        ("MHA_b2_hd64", 2, 8, 8, 64, 512),
+    ]:
+        torch.manual_seed(303)
+        q_in = torch.randn(bsz, q_heads, 8, head_dim, dtype=torch.float16, device=DEVICE) * 0.2
+        k_in = torch.randn(bsz, kv_heads, seq_len, head_dim, dtype=torch.float16, device=DEVICE) * 0.2
+        v_in = torch.randn(bsz, kv_heads, seq_len, head_dim, dtype=torch.float16, device=DEVICE) * 0.2
+        rep = q_heads // kv_heads
+        nat_att = F.scaled_dot_product_attention(q_in, k_in.repeat_interleave(rep, dim=1), v_in.repeat_interleave(rep, dim=1), is_causal=False)
+
+        for mode_label, allow_lossy, pol in [
+            ("lossless_z4_ssd", False, PrecisionPolicy.LOSSLESS_STRICT),
+            ("fp8_mixed", True, PrecisionPolicy.FP8_E4M3),
+        ]:
+            ctrl = UnifiedMemoryController(
+                zone1_budget_bytes=1 * 1024 ** 2,
+                zone2_budget_bytes=2 * 1024 ** 2,
+                host_budget_bytes=2 * 1024 ** 2,
+                ssd_budget_bytes=128 * 1024 ** 2,
+                min_ssd_bytes=4096,
+            )
+            kv = PagedKVCache(1, ctrl, block_size=64, recent_tokens=128, warm_tokens=128, kv_quant_policy=pol, allow_lossy_warm_cold=allow_lossy, device=DEVICE)
+            try:
+                for pos in range(0, seq_len, 64):
+                    _ = kv.append(0, k_in[:, :, pos : pos + 64, :], v_in[:, :, pos : pos + 64, :])
+                kr, vr = kv.get_kv(0)
+                vx_att = F.scaled_dot_product_attention(q_in, kr.repeat_interleave(rep, dim=1), vr.repeat_interleave(rep, dim=1), is_causal=False)
+                cos = float(F.cosine_similarity(nat_att.double().reshape(1, -1), vx_att.double().reshape(1, -1)).item())
+                rmse = float(torch.sqrt(torch.mean((nat_att.float() - vx_att.float()) ** 2)).item())
+                st = ctrl.stats()
+                arch_rows.append({
+                    "config": name,
+                    "batch": bsz,
+                    "q_heads": q_heads,
+                    "kv_heads": kv_heads,
+                    "head_dim": head_dim,
+                    "seq_len": seq_len,
+                    "mode": mode_label,
+                    "logical_kv_mib": round(st["logical_bytes"] / (1024 ** 2), 3),
+                    "physical_kv_mib": round(st["physical_bytes"] / (1024 ** 2), 3),
+                    "ssd_write_kib": round(st["ssd_write_bytes"] / 1024.0, 1),
+                    "attn_out_rmse": round(rmse, 6),
+                    "attn_out_cos_sim": round(cos, 6),
+                })
+            finally:
+                kv.close()
+                ctrl.close()
+
+    return {"extended_8k_12k_rows": ext_rows, "architecture_kv_matrix": arch_rows}
+
+
 def study_schedulers_six_workloads() -> List[Dict[str, Any]]:
     cap = 24
     rng = torch.Generator(device="cpu").manual_seed(1234)
@@ -371,8 +516,10 @@ def study_schedulers_six_workloads() -> List[Dict[str, Any]]:
 
 
 def main() -> int:
-    print("Running Study 2: KV Cache Context Scaling & 6-Workload Eviction Benchmarks...")
+    print("Running Study 2: KV Cache Context Scaling, MQA/GQA/MHA Matrix & 6-Workload Eviction Benchmarks...")
     s5 = study_kv_context_scaling()
+    s5_ext = study_kv_extended_and_arch_matrix()
+    s5.update(s5_ext)
     s6 = study_schedulers_six_workloads()
     out = {"section5_kv_validation": s5, "section6_scheduler_study": s6}
     out_path = Path(__file__).resolve().parent.parent / "benchmarks" / "study2_kv_scheduler.json"

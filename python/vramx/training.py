@@ -144,11 +144,11 @@ class PagedAdamW(torch.optim.Optimizer):
                     exp_avg_sq = st["exp_avg_sq"]
                     if wd != 0.0:
                         p.mul_(1.0 - lr * wd)
-                    exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                    exp_avg.lerp_(grad, 1.0 - beta1)
                     exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
                     bc1 = 1.0 - beta1 ** step_num
                     bc2 = 1.0 - beta2 ** step_num
-                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+                    denom = (exp_avg_sq.sqrt() / (bc2 ** 0.5)).add_(eps)
                     p.addcdiv_(exp_avg, denom, value=-(lr / bc1))
                     continue
 
@@ -204,12 +204,12 @@ class PagedAdamW(torch.optim.Optimizer):
                 if wd != 0.0:
                     p.mul_(1.0 - lr * wd)
 
-                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                exp_avg.lerp_(grad, 1.0 - beta1)
                 exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
 
                 bias_correction1 = 1.0 - beta1 ** step_num
                 bias_correction2 = 1.0 - beta2 ** step_num
-                denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
+                denom = (exp_avg_sq.sqrt() / (bias_correction2 ** 0.5)).add_(eps)
                 step_size = lr / bias_correction1
                 p.addcdiv_(exp_avg, denom, value=-step_size)
 
@@ -224,6 +224,78 @@ class PagedAdamW(torch.optim.Optimizer):
 
         self.last_step_ms = (time.perf_counter() - t0) * 1000.0
         return loss
+
+    @torch.no_grad()
+    def state_dict(self) -> Dict[str, Any]:
+        """Serialize complete AdamW state (materializing offloaded m/v tensors for checkpoints)."""
+        base = super().state_dict()
+        param_map: Dict[int, torch.nn.Parameter] = {}
+        idx = 0
+        for group in self.param_groups:
+            for p in group["params"]:
+                param_map[idx] = p
+                idx += 1
+        for pid_idx, p in param_map.items():
+            info = self._state_ids.get(id(p))
+            if info is None:
+                continue
+            step_num, m_tid, v_tid = info
+            m_cpu = self.controller.get_tensor(m_tid, device="cpu").clone()
+            v_cpu = self.controller.get_tensor(v_tid, device="cpu").clone()
+            base["state"][pid_idx] = {
+                "step": int(step_num),
+                "exp_avg": m_cpu,
+                "exp_avg_sq": v_cpu,
+            }
+        return base
+
+    @torch.no_grad()
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> None:
+        """Restore checkpointed optimizer states cleanly back into controller tiers."""
+        for _, m_tid, v_tid in self._state_ids.values():
+            self.controller.free_tensor(m_tid)
+            self.controller.free_tensor(v_tid)
+        self._state_ids.clear()
+
+        super().load_state_dict(state_dict)
+        state_prec = self.state_precision if self.quantize_states else PrecisionPolicy.LOSSLESS_STRICT
+        for group in self.param_groups:
+            for p in group["params"]:
+                nbytes = int(p.numel() * p.element_size())
+                st = self.state.get(p)
+                if not st or nbytes < self.min_offload_bytes:
+                    continue
+                if "exp_avg" in st and "exp_avg_sq" in st:
+                    step_val = st["step"]
+                    step_num = int(step_val.item()) if isinstance(step_val, torch.Tensor) else int(step_val)
+                    dev = str(p.device)
+                    m_t = st.pop("exp_avg").to(device=dev, dtype=p.dtype)
+                    v_t = st.pop("exp_avg_sq").to(device=dev, dtype=p.dtype)
+                    pid = id(p)
+                    m_meta = TensorMetadata(
+                        role=TensorRole.OPTIMIZER_STATE,
+                        lossless_required=not self.quantize_states,
+                        precision_policy=state_prec,
+                        dtype_str=str(p.dtype).replace("torch.", ""),
+                        shape=tuple(int(s) for s in p.shape),
+                        name=f"opt_m_{pid}",
+                    )
+                    v_meta = TensorMetadata(
+                        role=TensorRole.OPTIMIZER_STATE,
+                        lossless_required=not self.quantize_states,
+                        precision_policy=state_prec,
+                        dtype_str=str(p.dtype).replace("torch.", ""),
+                        shape=tuple(int(s) for s in p.shape),
+                        name=f"opt_v_{pid}",
+                    )
+                    m_tid = self.controller.put_tensor(
+                        m_t, metadata=m_meta, preferred_tier=self.offload_tier, allow_lossy=self.quantize_states
+                    )
+                    v_tid = self.controller.put_tensor(
+                        v_t, metadata=v_meta, preferred_tier=self.offload_tier, allow_lossy=self.quantize_states
+                    )
+                    self._state_ids[pid] = (step_num, m_tid, v_tid)
+                    st["step"] = step_num
 
     def close(self) -> None:
         for _, m_tid, v_tid in self._state_ids.values():

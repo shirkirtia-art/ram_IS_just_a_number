@@ -376,10 +376,54 @@ class PagedKVCache:
             assert tk is not None and tv is not None
             ks.append(tk if str(tk.device) == self.device else tk.to(self.device))
             vs.append(tv if str(tv.device) == self.device else tv.to(self.device))
+        if not ks:
+            empty_dt = torch.float16
+            return (
+                torch.empty((0, 1, 0, 1), dtype=empty_dt, device=self.device),
+                torch.empty((0, 1, 0, 1), dtype=empty_dt, device=self.device),
+            )
         # Async prefetch next decoder layer ahead of attention execution
         if layer_idx + 1 < self.num_layers:
             self.prefetch_layer(layer_idx + 1)
         return torch.cat(ks, dim=2), torch.cat(vs, dim=2)
+
+    def ensure_layer(self, layer_idx: int) -> None:
+        while self.num_layers <= layer_idx:
+            self._blocks.append([])
+            self._tail_k.append(None)
+            self._tail_v.append(None)
+            self.seq_len_per_layer.append(0)
+            self.num_layers += 1
+
+    def reset_layer(self, layer_idx: int) -> None:
+        if layer_idx < 0 or layer_idx >= self.num_layers:
+            return
+        for blk in self._blocks[layer_idx]:
+            self.controller.free_tensor(blk.k_tid)
+            self.controller.free_tensor(blk.v_tid)
+        self._blocks[layer_idx].clear()
+        self._tail_k[layer_idx] = None
+        self._tail_v[layer_idx] = None
+        self.seq_len_per_layer[layer_idx] = 0
+
+    def replace_layer(self, layer_idx: int, key: torch.Tensor, value: torch.Tensor) -> None:
+        self.ensure_layer(layer_idx)
+        self.reset_layer(layer_idx)
+        if key.numel() > 0 and key.shape[2] > 0:
+            self.append(layer_idx, key, value)
+
+    def crop_layer(self, layer_idx: int, tokens_to_remove: int) -> None:
+        if tokens_to_remove == 0 or layer_idx >= self.num_layers:
+            return
+        cur_len = self.seq_len_per_layer[layer_idx]
+        if cur_len == 0:
+            return
+        keep_len = max(0, cur_len - abs(int(tokens_to_remove)))
+        if keep_len == 0:
+            self.reset_layer(layer_idx)
+            return
+        k_full, v_full = self.get_kv(layer_idx)
+        self.replace_layer(layer_idx, k_full[:, :, :keep_len, :], v_full[:, :, :keep_len, :])
 
     def tier_breakdown(self) -> Dict[str, int]:
         counts: Dict[str, int] = {t.value: 0 for t in MemoryTier}

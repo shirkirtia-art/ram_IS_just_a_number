@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import zstandard as zstd
 
-from .metadata import MemoryTier, PrecisionPolicy, TensorMetadata
+from .metadata import MemoryTier, PrecisionPolicy, TensorMetadata, is_safe_strided_layout
 from .quantization import (
     QuantMetadata,
     QuantizedTensor,
@@ -81,11 +81,26 @@ class CompressedBlob:
     quant_meta: Optional[QuantMetadata] = None
     checksum_crc32: Optional[int] = None
     role_tag: str = "generic"
+    orig_stride: Optional[Tuple[int, ...]] = None
 
     @property
     def compression_ratio(self) -> float:
         denom = max(1, self.compressed_bytes)
         return float(self.original_bytes) / float(denom)
+
+
+def restore_tensor_stride(t: torch.Tensor, orig_stride: Optional[Tuple[int, ...]]) -> torch.Tensor:
+    """Restore original non-contiguous memory layout (e.g., transposed weights, channels_last) safely."""
+    if orig_stride is None or t.numel() == 0:
+        return t
+    target_stride = tuple(int(s) for s in orig_stride)
+    if tuple(int(s) for s in t.stride()) == target_stride:
+        return t
+    if not is_safe_strided_layout(tuple(int(s) for s in t.shape), target_stride):
+        return t
+    out = torch.empty_strided(t.shape, target_stride, dtype=t.dtype, device=t.device)
+    out.copy_(t)
+    return out
 
 
 def _dtype_to_str(dt: torch.dtype) -> str:
@@ -455,6 +470,12 @@ class CodecPolicyEngine:
         t0 = time.perf_counter()
         dtype_str = _dtype_to_str(tensor.dtype)
         shape = tuple(int(s) for s in tensor.shape)
+        raw_stride = tuple(int(s) for s in tensor.stride())
+        orig_stride = (
+            raw_stride
+            if (not tensor.is_contiguous() and is_safe_strided_layout(shape, raw_stride))
+            else None
+        )
         orig_bytes = int(tensor.numel() * tensor.element_size())
 
         if force_codec is not None:
@@ -553,6 +574,7 @@ class CodecPolicyEngine:
             quant_meta=q_meta,
             checksum_crc32=crc if self.verify_integrity else None,
             role_tag=metadata.role.value,
+            orig_stride=orig_stride,
         )
 
     def decompress(self, blob: CompressedBlob, *, device: str = "cpu") -> torch.Tensor:
@@ -603,4 +625,4 @@ class CodecPolicyEngine:
         self.telemetry.decompress_ms += dt_dec
         if blob.codec_id in (CodecId.LZ4, CodecId.ZSTD):
             self.cost_model.update_throughput(blob.codec_id, blob.original_bytes, dec_ms=dt_dec)
-        return out
+        return restore_tensor_stride(out, blob.orig_stride)

@@ -14,7 +14,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import platform
+import statistics
+import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -45,6 +49,31 @@ DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 def _sync() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
+
+
+def _stat_dist(vals: List[float]) -> Dict[str, float]:
+    s = sorted(vals)
+    n = len(s)
+    if n == 0:
+        return {"median": 0.0, "p95": 0.0, "std": 0.0, "min": 0.0, "max": 0.0}
+    p95_idx = min(n - 1, int(math.ceil(0.95 * n)) - 1)
+    return {
+        "median": round(statistics.median(s), 3),
+        "p95": round(s[p95_idx], 3),
+        "std": round(statistics.pstdev(s) if n > 1 else 0.0, 3),
+        "min": round(s[0], 3),
+        "max": round(s[-1], 3),
+    }
+
+
+def _driver_version() -> str:
+    try:
+        return subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            text=True,
+        ).strip().splitlines()[0]
+    except Exception:
+        return "unknown"
 
 
 def bench_codecs() -> List[Dict[str, Any]]:
@@ -351,9 +380,11 @@ def bench_five_way_training() -> List[Dict[str, Any]]:
 
         try:
             _sync()
-            t0 = time.perf_counter()
             losses: List[float] = []
-            for _ in range(steps):
+            step_times_ms: List[float] = []
+            for st_idx in range(steps + 1):  # step 0 = cold-start warmup, steps 1..steps = steady state
+                _sync()
+                ts0 = time.perf_counter()
                 if opt_std is not None:
                     opt_std.zero_grad(set_to_none=True)
                 else:
@@ -382,10 +413,14 @@ def bench_five_way_training() -> List[Dict[str, Any]]:
                         loss = loss_fn(m(x), y)
                         loss.backward()
                     opt_ai.step()
+                _sync()
+                step_times_ms.append((time.perf_counter() - ts0) * 1000.0)
                 losses.append(float(loss.item()))
 
-            _sync()
-            elapsed_s = time.perf_counter() - t0
+            cold_step_ms = step_times_ms[0]
+            steady_times = step_times_ms[1:]
+            steady_stats = _stat_dist(steady_times)
+            med_ms = max(1e-6, steady_stats["median"])
             peak_mib = torch.cuda.max_memory_allocated() / (1024 ** 2) if torch.cuda.is_available() else 0.0
 
             if label == "A. Native PyTorch":
@@ -408,8 +443,10 @@ def bench_five_way_training() -> List[Dict[str, Any]]:
                 "peak_vram_mib": round(peak_mib, 2),
                 "host_ram_mib": round(host_used_mib, 2),
                 "comp_ratio": round(ratio, 2),
-                "step_ms": round((elapsed_s * 1000.0) / steps, 2),
-                "steps_per_sec": round(steps / max(1e-6, elapsed_s), 2),
+                "cold_start_step_ms": round(cold_step_ms, 2),
+                "step_ms": round(med_ms, 2),
+                "step_ms_stats": steady_stats,
+                "steps_per_sec": round(1000.0 / med_ms, 2),
                 "final_loss": round(losses[-1], 5),
                 "loss_diff": round(loss_diff, 7),
                 "max_param_diff": round(max_pdiff, 7),
@@ -479,16 +516,29 @@ def bench_five_way_inference() -> List[Dict[str, Any]]:
                     return h
 
                 _sync()
-                t0 = time.perf_counter()
+                # Warmup pass
                 cur = run_native(prompt)[:, -1:, :]
                 _sync()
-                ft_ms = (time.perf_counter() - t0) * 1000.0
-                t1 = time.perf_counter()
-                for _ in range(gen_steps):
-                    cur = run_native(cur)
-                _sync()
-                dec_ms = (time.perf_counter() - t1) * 1000.0
-                tok_s = gen_steps / max(1e-6, dec_ms / 1000.0)
+                ft_list: List[float] = []
+                tps_list: List[float] = []
+                for _rep in range(5):
+                    k_list = [None] * num_layers
+                    v_list = [None] * num_layers
+                    _sync()
+                    t0 = time.perf_counter()
+                    cur = run_native(prompt)[:, -1:, :]
+                    _sync()
+                    ft_list.append((time.perf_counter() - t0) * 1000.0)
+                    t1 = time.perf_counter()
+                    for _ in range(gen_steps):
+                        cur = run_native(cur)
+                    _sync()
+                    dec_ms = (time.perf_counter() - t1) * 1000.0
+                    tps_list.append(gen_steps / max(1e-6, dec_ms / 1000.0))
+                ft_stats = _stat_dist(ft_list)
+                tps_stats = _stat_dist(tps_list)
+                ft_ms = ft_stats["median"]
+                tok_s = tps_stats["median"]
                 kv_log_mib = sum(k.numel() * k.element_size() + v.numel() * v.element_size() for k, v in zip(k_list, v_list) if k is not None) / (1024 ** 2)
                 kv_phys_mib = kv_log_mib
                 ref_out = cur.detach().clone()
@@ -534,16 +584,34 @@ def bench_five_way_inference() -> List[Dict[str, Any]]:
                     return h
 
                 _sync()
-                t0 = time.perf_counter()
-                cur = run_legacy(prompt)[:, -1:, :]
-                _sync()
-                ft_ms = (time.perf_counter() - t0) * 1000.0
-                t1 = time.perf_counter()
-                for _ in range(gen_steps):
-                    cur = run_legacy(cur)
-                _sync()
-                dec_ms = (time.perf_counter() - t1) * 1000.0
-                tok_s = gen_steps / max(1e-6, dec_ms / 1000.0)
+                # Warmup pass
+                _ = run_legacy(prompt)[:, -1:, :]
+                for bk, bv, _, _ in vbufs:
+                    bk.free()
+                    bv.free()
+                vbufs.clear()
+                ft_list = []
+                tps_list = []
+                for _rep in range(5):
+                    for bk, bv, _, _ in vbufs:
+                        bk.free()
+                        bv.free()
+                    vbufs.clear()
+                    _sync()
+                    t0 = time.perf_counter()
+                    cur = run_legacy(prompt)[:, -1:, :]
+                    _sync()
+                    ft_list.append((time.perf_counter() - t0) * 1000.0)
+                    t1 = time.perf_counter()
+                    for _ in range(gen_steps):
+                        cur = run_legacy(cur)
+                    _sync()
+                    dec_ms = (time.perf_counter() - t1) * 1000.0
+                    tps_list.append(gen_steps / max(1e-6, dec_ms / 1000.0))
+                ft_stats = _stat_dist(ft_list)
+                tps_stats = _stat_dist(tps_list)
+                ft_ms = ft_stats["median"]
+                tok_s = tps_stats["median"]
                 kv_log_mib = sum(b[0].nbytes + b[1].nbytes for b in vbufs) / (1024 ** 2)
                 kv_phys_mib = kv_log_mib
                 for bk, bv, _, _ in vbufs:
@@ -565,9 +633,20 @@ def bench_five_way_inference() -> List[Dict[str, Any]]:
                     rt.configure_inference(kv_cache_compression=True, recent_kv_tokens=32, warm_kv_tokens=96, kv_precision="fp8_e4m3")
                     eng = LLMInferenceEngine(layers, ctrl, block_size=16, recent_tokens=32, warm_tokens=96, kv_quant_policy=PrecisionPolicy.FP8_E4M3, allow_lossy_kv=True, device=DEVICE)
 
-                res = eng.benchmark_decode(prompt, gen_steps)
-                ft_ms = res["first_token_ms"]
-                tok_s = res["tokens_per_sec"]
+                _ = eng.benchmark_decode(prompt, gen_steps)  # warmup
+                eng.kv_cache.close()
+                ft_list = []
+                tps_list = []
+                res: Dict[str, Any] = {}
+                for _rep in range(5):
+                    eng.kv_cache.close()
+                    res = eng.benchmark_decode(prompt, gen_steps)
+                    ft_list.append(float(res["first_token_ms"]))
+                    tps_list.append(float(res["tokens_per_sec"]))
+                ft_stats = _stat_dist(ft_list)
+                tps_stats = _stat_dist(tps_list)
+                ft_ms = ft_stats["median"]
+                tok_s = tps_stats["median"]
                 st = res["controller_stats"]
                 kv_log_mib = st["logical_bytes"] / (1024 ** 2)
                 kv_phys_mib = st["physical_bytes"] / (1024 ** 2)
@@ -577,7 +656,9 @@ def bench_five_way_inference() -> List[Dict[str, Any]]:
             "config": label,
             "context_tokens": prompt_len + gen_steps,
             "first_token_ms": round(ft_ms, 2),
+            "first_token_ms_stats": ft_stats,
             "decode_tok_s": round(tok_s, 1),
+            "decode_tok_s_stats": tps_stats,
             "kv_logical_mib": round(kv_log_mib, 3),
             "kv_physical_mib": round(kv_phys_mib, 3),
             "kv_comp_ratio": round(kv_log_mib / max(1e-6, kv_phys_mib), 2),
@@ -704,11 +785,19 @@ def bench_over_vram_context() -> Dict[str, Any]:
 
 def main() -> int:
     print(f"Running VRAMX-AI Benchmark Suite on {DEVICE}...")
-    dev_meta: Dict[str, Any] = {"device": DEVICE, "torch": torch.__version__}
+    dev_meta: Dict[str, Any] = {
+        "device": DEVICE,
+        "torch": torch.__version__,
+        "python": platform.python_version(),
+        "os": platform.platform(),
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "benchmark_methodology": {"warmup_iters": 1, "steady_state_reps": 5, "statistic": "median_and_p95"},
+    }
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         dev_meta["gpu_name"] = props.name
         dev_meta["compute_capability"] = f"{props.major}.{props.minor}"
+        dev_meta["driver_version"] = _driver_version()
         dev_meta["total_vram_mib"] = round(props.total_memory / (1024 ** 2), 1)
 
     codecs = bench_codecs()

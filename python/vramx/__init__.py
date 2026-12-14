@@ -839,6 +839,7 @@ else:  # pragma: no cover
 
 
 from .config import VramxAIConfig, ZoneConfig
+from . import integrations
 from .metadata import (
     MemoryTier,
     PrecisionPolicy,
@@ -903,6 +904,7 @@ __all__ = [
     "PagedKVCache",
     "OffloadedCausalAttentionBlock",
     "LLMInferenceEngine",
+    "integrations",
     "QuantMetadata",
     "QuantizedTensor",
     "quantize_int8",
