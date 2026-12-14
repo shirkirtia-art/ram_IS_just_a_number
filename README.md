@@ -196,4 +196,25 @@ python3 tools/calibrate_and_verify.py --post-hoc-hf /path/to/SmolLM2-135M --out 
 | [test_phase2.cu](test_phase2.cu) | Phase 2 unit tests & read/compress microbenchmarks |
 | [test_phase3.cu](test_phase3.cu) | Phase 3 integration, Clock-Pro, multi-GPU auto-config, fault-injection & Test 6 NVMe checks |
 | [bench_suite.cu](bench_suite.cu) | Phase 4 workload benchmarks (`2–12 GiB` vs Native/`UM-Def`/`UM-Pref` + `20.0 GiB` `--nvme-bench`) |
+
+---
+
+## 6. VRAMX-AI Adaptive Engine (`feature/vramx-ai`)
+
+Built on top of `libvramx`, VRAMX-AI adds an AI-aware 4-tier `UnifiedMemoryController` (`python/vramx/`), modular multi-codec engine (`ZERO_PAGE`, CUDA `BDI`, `LZ4`, `ZSTD`, opt-in `INT8`/`FP8`/`NF4`, `RAW`), role-aware tensor classification (`TensorRole`), `PagedAdamW` + `ai_saved_tensors_hooks` training offload, `PagedKVCache` + `OffloadedCausalAttentionBlock` LLM inference, configurable eviction policies (`workload_aware`, `clock_pro`, `arc`, `lru`, `lfu`), YAML configuration (`VramxAIConfig`), and CLI monitoring (`bin/vramx`):
+
+```bash
+# CLI monitoring & quick probes
+PYTHONPATH=python ./bin/vramx info
+PYTHONPATH=python ./bin/vramx memory
+PYTHONPATH=python ./bin/vramx compression [--allow-lossy]
+PYTHONPATH=python ./bin/vramx benchmark [--ai-training | --llm-inference]
+
+# Comprehensive test & benchmark suites
+PYTHONPATH=python python3 tests/test_vramx_ai.py
+PYTHONPATH=python python3 benchmarks/bench_vramx_ai.py
+PYTHONPATH=python python3 tools/eval_learned_compression.py   # [EXPERIMENTAL] trained weight eval
+```
+
+See detailed architecture, empirical benchmarks, API guide, and honest scope limits in [docs/VRAMX_AI_ARCHITECTURE.md](docs/VRAMX_AI_ARCHITECTURE.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/API_REFERENCE.md](docs/API_REFERENCE.md), and [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
 | [pure_vram_1t_engine.cu](pure_vram_1t_engine.cu) | Experimental `v3.3` pool-scale macro-tile demo, `--equal-bytes` & `.vramx1t` inference |

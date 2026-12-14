@@ -1,0 +1,98 @@
+{
+  "device": "cuda:0",
+  "params": 1853568,
+  "train_steps": 360,
+  "train_sec": 56.519,
+  "init_val": {
+    "loss": 5.022452354431152,
+    "ppl": 151.78307364523968,
+    "acc": 0.006510416977107525,
+    "tok_s": 43349.42813733266
+  },
+  "trained_val": {
+    "loss": 3.0068862438201904,
+    "ppl": 20.22432815436884,
+    "acc": 0.5302734375,
+    "tok_s": 316195.30587227206
+  },
+  "rows": [
+    {
+      "method": "dense_fp32",
+      "fp32_mib": 7.031,
+      "comp_mib": 7.031,
+      "ratio_vs_fp32": 1.0,
+      "mean_rmse": 0.0,
+      "mean_cossim": 1.0,
+      "val_ppl": 20.224,
+      "val_acc": 53.03,
+      "eval_tok_s": 242310.0
+    },
+    {
+      "method": "int8_per_block",
+      "fp32_mib": 7.031,
+      "comp_mib": 1.868,
+      "ratio_vs_fp32": 3.76,
+      "mean_rmse": 0.000879,
+      "mean_cossim": 0.999986,
+      "val_ppl": 20.246,
+      "val_acc": 53.03,
+      "eval_tok_s": 315249.0
+    },
+    {
+      "method": "fp8_e4m3",
+      "fp32_mib": 7.031,
+      "comp_mib": 1.758,
+      "ratio_vs_fp32": 4.0,
+      "mean_rmse": 0.004077,
+      "mean_cossim": 0.999651,
+      "val_ppl": 20.042,
+      "val_acc": 52.78,
+      "eval_tok_s": 314672.0
+    },
+    {
+      "method": "nf4_grouped",
+      "fp32_mib": 7.031,
+      "comp_mib": 0.934,
+      "ratio_vs_fp32": 7.53,
+      "mean_rmse": 0.014068,
+      "mean_cossim": 0.99593,
+      "val_ppl": 20.088,
+      "val_acc": 51.96,
+      "eval_tok_s": 244432.0
+    },
+    {
+      "method": "codebook_vq_4bit",
+      "fp32_mib": 7.031,
+      "comp_mib": 0.441,
+      "ratio_vs_fp32": 15.95,
+      "mean_rmse": 0.050249,
+      "mean_cossim": 0.948319,
+      "val_ppl": 20.261,
+      "val_acc": 42.5,
+      "eval_tok_s": 161565.0
+    },
+    {
+      "method": "low_rank_svd_25pct",
+      "fp32_mib": 7.031,
+      "comp_mib": 1.184,
+      "ratio_vs_fp32": 5.94,
+      "mean_rmse": 0.102433,
+      "mean_cossim": 0.7532,
+      "val_ppl": 304.453,
+      "val_acc": 7.34,
+      "eval_tok_s": 192983.0
+    },
+    {
+      "method": "shared_basis_tile",
+      "fp32_mib": 7.031,
+      "comp_mib": 0.331,
+      "ratio_vs_fp32": 21.23,
+      "mean_rmse": 0.126627,
+      "mean_cossim": 0.413757,
+      "val_ppl": 144.843,
+      "val_acc": 1.96,
+      "eval_tok_s": 195002.0
+    }
+  ],
+  "note": "Evaluated on genuinely trained TinyCausalLM weights. Distinct from `pure_vram_1t_engine`, which demonstrates shared-basis macro-tile page indexing over synthetic tiles."
+}

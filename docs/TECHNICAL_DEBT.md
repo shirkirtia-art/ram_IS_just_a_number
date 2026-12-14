@@ -1,19 +1,18 @@
 # Technical Debt & Architectural Limitations
 
-1. **Single-Codec Lock-In Across Tiers:**
-   - Zone 2, Zone 3 (`HostSlabPool`), and Zone 4 (`DiskSlabPool`) all store the exact same GPU-produced BDI/RAW 4 KB slabs. Host RAM and NVMe SSD cannot leverage CPU-efficient codecs (`LZ4`, `Zstandard`) or larger-block compression when beneficial.
-2. **No Lossy / Quantization-Aware Storage:**
-   - Only lossless BDI (`U32`/`I32`/`F32`), zero-page elision, and `RAW_4KB` exist. There is no optional `INT8`, `FP8`, or `NF4` quantization with per-tensor/per-block scaling metadata.
-3. **No AI Tensor Classification:**
-   - `libvramx` treats all buffers uniformly (`BdiDomain` + `CompressionHint` + `ExtentHint`). It does not distinguish model weights, activations, gradients, optimizer states, KV cache, or temporary buffers.
-4. **Limited PyTorch Training & Inference Scope:**
-   - `python/vramx/__init__.py` supports activation offloading (`saved_tensors_hooks`, `OffloadedSequential`, `offload_module`), but lacks optimizer-state offloading, paged/quantized KV-cache management, and Hugging Face / Transformer attention integration.
-5. **Unverified Build & Kernel Paths:**
+1. **Single-Codec Lock-In Across C++ Tiers (`runtime.cu`):** *(Mitigated in Python `UnifiedMemoryController`, open in C++ core)*
+   - C++ Zone 2, Zone 3 (`HostSlabPool`), and Zone 4 (`DiskSlabPool`) store GPU-produced BDI/RAW 4 KB slabs. Python `UnifiedMemoryController` adds `LZ4`/`ZSTD`/quantized codecs for Zone 3/Zone 4, while C++-only workloads still use GPU BDI/RAW.
+2. **Optional Lossy / Quantization-Aware Storage:** *(Implemented in Python `quantization.py` / `codecs.py`, open in C++ CUDA kernels)*
+   - Python supports opt-in `INT8`, `FP8`, and `NF4` quantization with per-tensor/per-block scaling; C++ Zone 2 (`bdi_codec.cuh`) remains strictly lossless BDI/ZERO/RAW.
+3. **AI Tensor Classification:** *(Implemented in Python `metadata.py` / `controller.py`)*
+   - Python classifies weights, activations, gradients, optimizer states, KV cache, attention, embeddings, and temp buffers; C++ `Runtime` operates on raw typed/untimed byte buffers (`BdiDomain` + `CompressionHint` + `ExtentHint`).
+4. **PyTorch Training & Inference Integration Scope:** *(Extended in Python `training.py`, `kv_cache.py`, `inference.py`)*
+   - Optimizer offloading (`PagedAdamW`) and `PagedKVCache` + `OffloadedCausalAttentionBlock` are now implemented and verified; Hugging Face `transformers` direct integration remains unverified locally because `transformers` is not installed.
+5. **Unverified Build & Kernel Paths:** *(Open)*
    - `nvcc` (`USE_NVRTC=0`) is not installed locally; only `USE_NVRTC=1` has been compiled and executed.
-   - `SYS_io_uring_setup` returns `ENOSYS` in the test container, leaving the `io_uring` path unverified on bare metal.
-6. **Observability & Configuration:**
-   - No YAML configuration loader and no `vramx` CLI (`vramx info`, `vramx memory`, `vramx compression`, `vramx benchmark`).
-7. **Monolithic `runtime.cu`:**
-   - `runtime.cu` (~3,900+ lines) combines CUDA driver/NVRTC helpers, `HostSlabPool`, Clock-Pro eviction, triple-buffered DMA, and linear ingest/materialize orchestration in one file.
-8. **Unused `CODEC_DELTA_XOR` Stub:**
+   - `SYS_io_uring_setup` returns `ENOSYS` in the test container, leaving the `io_uring` path unverified on bare metal (`pread`/`pwrite` fallback verified).
+6. **YAML Configuration & `vramx` CLI:** *(Implemented in Python `config.py` & `cli.py` / `bin/vramx`)*
+7. **Monolithic `runtime.cu`:** *(Open)*
+   - `runtime.cu` combines CUDA driver/NVRTC helpers, `HostSlabPool`, Clock-Pro eviction, triple-buffered DMA, and linear ingest/materialize orchestration in one file.
+8. **Unused `CODEC_DELTA_XOR` Stub:** *(Open)*
    - `VramxCodec::CODEC_DELTA_XOR = 2u` is reserved in `vramx_pte.cuh` and referenced in docs, but has no encoder/decoder in `bdi_codec.cuh` or `page_view.cuh`.
