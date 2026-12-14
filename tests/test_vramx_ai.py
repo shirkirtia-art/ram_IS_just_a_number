@@ -4,7 +4,9 @@ AI training, LLM KV-cache inference, reliability/corruption detection, config, a
 
 from __future__ import annotations
 
+import copy
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -445,6 +447,191 @@ class TestConfigRuntimeAPIAndCLI(unittest.TestCase):
         self.assertIn("VRAMX-AI 4-Tier Memory Status", out)
         self.assertIn("VRAMX-AI Adaptive Codec Probe", out)
         self.assertIn("VRAMX-AI LLM Inference Benchmark", out)
+
+
+def _make_complete_regression_fixtures():
+    trn_base = [
+        {"config": "A. Native PyTorch", "step_ms": 23.0, "peak_vram_mib": 176.4},
+        {"config": "C. libvramx + Adaptive Lossless", "step_ms": 93.3, "peak_vram_mib": 199.05},
+        {"config": "D. libvramx + AI Quantization", "step_ms": 76.2, "peak_vram_mib": 160.8},
+        {"config": "E. Complete VRAMX-AI", "step_ms": 90.85, "peak_vram_mib": 156.26},
+    ]
+    trn_lat = [
+        {"config": "A. Native PyTorch", "step_ms": 23.0, "peak_vram_mib": 176.4, "loss_diff": 0.0, "max_param_diff": 0.0},
+        {"config": "C. libvramx + Adaptive Lossless", "step_ms": 42.9, "peak_vram_mib": 199.0, "loss_diff": 0.0, "max_param_diff": 1.5e-6},
+        {"config": "D. libvramx + AI Quantization", "step_ms": 45.0, "peak_vram_mib": 160.8, "loss_diff": 0.002, "max_param_diff": 0.01},
+        {"config": "E. Complete VRAMX-AI", "step_ms": 29.7, "peak_vram_mib": 156.2, "loss_diff": 0.0, "max_param_diff": 1.5e-6},
+    ]
+    inf_base = [
+        {"config": cfg, "decode_tok_s": 100.0, "first_token_ms": 40.0}
+        for cfg in (
+            "A. Native PyTorch",
+            "C. libvramx + Adaptive Lossless",
+            "D. libvramx + AI Quantization",
+            "E. Complete VRAMX-AI",
+        )
+    ]
+    inf_lat = [
+        {"config": "A. Native PyTorch", "decode_tok_s": 600.0, "first_token_ms": 15.0, "kv_comp_ratio": 1.0, "kv_rmse": 0.0, "kv_cos_sim": 1.0, "out_cos_sim": 1.0},
+        {"config": "C. libvramx + Adaptive Lossless", "decode_tok_s": 438.0, "first_token_ms": 19.3, "kv_comp_ratio": 1.0, "kv_rmse": 0.0, "kv_cos_sim": 1.0, "out_cos_sim": 1.0},
+        {"config": "D. libvramx + AI Quantization", "decode_tok_s": 247.0, "first_token_ms": 30.0, "kv_comp_ratio": 3.0, "kv_rmse": 0.01, "kv_cos_sim": 0.9995, "out_cos_sim": 0.99997},
+        {"config": "E. Complete VRAMX-AI", "decode_tok_s": 242.0, "first_token_ms": 29.4, "kv_comp_ratio": 3.0, "kv_rmse": 0.01, "kv_cos_sim": 0.9995, "out_cos_sim": 0.99997},
+    ]
+    baseline = {
+        "gpu_name": "NVIDIA GeForce RTX 2050",
+        "compute_capability": "8.6",
+        "training_comparison": trn_base,
+        "inference_comparison": inf_base,
+        "long_context_kv_scaling": {"vramx_ai_peak_vram_mib": 182.38, "elapsed_ms": 1004.82},
+    }
+    latest = {
+        "gpu_name": "NVIDIA GeForce RTX 2050",
+        "compute_capability": "8.6",
+        "training_comparison": trn_lat,
+        "inference_comparison": inf_lat,
+        "long_context_kv_scaling": {
+            "logical_kv_mib": 768.0,
+            "native_peak_vram_mib": 784.25,
+            "vramx_ai_peak_vram_mib": 176.27,
+            "elapsed_ms": 496.25,
+            "vram_reduction_ratio": 4.45,
+            "zone1_gpu_mib": 64.0,
+            "zone2_gpu_mib": 64.0,
+        },
+    }
+    study1 = {
+        "section4_numerical_quality": {
+            "training_quality_matrix": [
+                {"variant": "native_fp32_ref", "grad_rel_l2_step0": 0.0, "grad_cos_step0": 1.0, "val_ppl_mean": 45.0, "val_acc_mean_pct": 30.0, "logit_kl_vs_native": 0.0},
+                {"variant": "vramx_lossless", "grad_rel_l2_step0": 0.0, "grad_cos_step0": 1.0, "max_loss_curve_diff": 0.0, "val_ppl_mean": 45.0, "val_acc_mean_pct": 30.0, "logit_kl_vs_native": 0.0},
+                {"variant": "act_int8_only", "grad_rel_l2_step0": 0.004, "grad_cos_step0": 0.9999, "val_ppl_mean": 45.1, "val_acc_mean_pct": 29.9, "logit_kl_vs_native": 0.002},
+                {"variant": "act_fp8_only", "grad_rel_l2_step0": 0.007, "grad_cos_step0": 0.9999, "val_ppl_mean": 45.2, "val_acc_mean_pct": 29.9, "logit_kl_vs_native": 0.003},
+                {"variant": "opt_fp8_only", "grad_rel_l2_step0": 0.0, "grad_cos_step0": 1.0, "val_ppl_mean": 45.1, "val_acc_mean_pct": 29.9, "logit_kl_vs_native": 0.003},
+                {"variant": "combined_int8_act_fp8_opt", "grad_rel_l2_step0": 0.004, "grad_cos_step0": 0.9999, "val_ppl_mean": 45.2, "val_acc_mean_pct": 29.8, "logit_kl_vs_native": 0.0035},
+            ]
+        }
+    }
+    rows = []
+    for ctx in (256, 512, 1024, 2048, 4096):
+        for mode in ("vramx_lossless_z2_z3", "vramx_fp8_warm_cold", "vramx_int8_warm_cold", "vramx_fp8_zone4_ssd_spill"):
+            is_ll = mode == "vramx_lossless_z2_z3"
+            rows.append({
+                "context": ctx,
+                "mode": mode,
+                "kv_l0_rmse": 0.0 if is_ll else 0.015,
+                "logit_kl": 0.0 if is_ll else 0.001,
+                "nat_ppl": 20.0,
+                "vramx_ppl": 20.0 if is_ll else 20.05,
+                "gen_token_match": "24/24",
+                "ratio": 1.0 if is_ll else 3.2,
+            })
+    study2 = {"section5_kv_validation": {"context_scaling_rows": rows}}
+    return baseline, latest, study1, study2
+
+
+class TestRegressionRunnerGates(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = str(Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        from benchmarks import regression_runner
+        cls.rr = regression_runner
+
+    def test_complete_fixtures_pass_and_separate_vram_metrics(self) -> None:
+        base, lat, s1, s2 = _make_complete_regression_fixtures()
+        rep = self.rr.evaluate_regression(base, lat, study1=s1, study2=s2, require_studies=True, require_clean=False)
+        self.assertEqual(rep["status"], "PASS", msg=str(rep))
+        self.assertEqual(rep["missing_checks"], [])
+        self.assertEqual(rep["regressions_detected"], [])
+
+        kv_row = [c for c in rep["checks"] if c["area"] == "kv_12k_scaling"][0]
+        self.assertAlmostEqual(kv_row["vram_delta_vs_baseline_vramx_pct"], -3.35, places=2)
+        self.assertAlmostEqual(kv_row["vram_reduction_vs_native_factor"], 4.45, places=2)
+        self.assertAlmostEqual(kv_row["logical_kv_to_gpu_kv_factor"], 6.00, places=2)
+
+    def test_missing_entries_metrics_and_nan_fail_hard(self) -> None:
+        base, lat, s1, s2 = _make_complete_regression_fixtures()
+
+        # Missing required training config in latest -> FAIL_MISSING_CHECK (no silent skip)
+        lat_missing_trn = copy.deepcopy(lat)
+        lat_missing_trn["training_comparison"] = lat_missing_trn["training_comparison"][:-1]
+        rep1 = self.rr.evaluate_regression(base, lat_missing_trn, study1=s1, study2=s2, require_studies=True)
+        self.assertEqual(rep1["status"], "FAIL_MISSING_CHECK")
+        self.assertTrue(any("E. Complete VRAMX-AI" in m for m in rep1["missing_checks"]))
+
+        # Missing required Study 2 (ctx=4096, mode=vramx_fp8_zone4_ssd_spill) row
+        s2_missing_row = copy.deepcopy(s2)
+        s2_missing_row["section5_kv_validation"]["context_scaling_rows"] = [
+            r
+            for r in s2_missing_row["section5_kv_validation"]["context_scaling_rows"]
+            if not (r["context"] == 4096 and r["mode"] == "vramx_fp8_zone4_ssd_spill")
+        ]
+        rep2 = self.rr.evaluate_regression(base, lat, study1=s1, study2=s2_missing_row, require_studies=True)
+        self.assertEqual(rep2["status"], "FAIL_MISSING_CHECK")
+        self.assertTrue(any("context=4096" in m and "vramx_fp8_zone4_ssd_spill" in m for m in rep2["missing_checks"]))
+
+        # Missing metric key in Study 1
+        s1_missing_key = copy.deepcopy(s1)
+        del s1_missing_key["section4_numerical_quality"]["training_quality_matrix"][2]["logit_kl_vs_native"]
+        rep3 = self.rr.evaluate_regression(base, lat, study1=s1_missing_key, study2=s2, require_studies=True)
+        self.assertEqual(rep3["status"], "FAIL_MISSING_CHECK")
+        self.assertTrue(any("logit_kl_vs_native" in m for m in rep3["missing_checks"]))
+
+        # NaN metric in Study 2
+        s2_nan = copy.deepcopy(s2)
+        s2_nan["section5_kv_validation"]["context_scaling_rows"][0]["kv_l0_rmse"] = float("nan")
+        rep4 = self.rr.evaluate_regression(base, lat, study1=s1, study2=s2_nan, require_studies=True)
+        self.assertEqual(rep4["status"], "FAIL_MISSING_CHECK")
+        self.assertTrue(any("NON-FINITE" in m for m in rep4["missing_checks"]))
+
+        # Missing Study 1 JSON entirely when require_studies=True
+        rep5 = self.rr.evaluate_regression(base, lat, study1=None, study2=s2, require_studies=True)
+        self.assertEqual(rep5["status"], "FAIL_MISSING_CHECK")
+
+    def test_numerical_quality_gates_enforce_kl_ppl_grad_loss_and_token_match(self) -> None:
+        base, lat, s1, s2 = _make_complete_regression_fixtures()
+
+        # 1. Study 1 KL divergence gate (> 0.05)
+        s1_bad_kl = copy.deepcopy(s1)
+        s1_bad_kl["section4_numerical_quality"]["training_quality_matrix"][2]["logit_kl_vs_native"] = 0.08
+        rep_kl = self.rr.evaluate_regression(base, lat, study1=s1_bad_kl, study2=s2, require_studies=True)
+        self.assertEqual(rep_kl["status"], "FAIL_REGRESSION")
+        self.assertTrue(any("KL=0.08" in r for r in rep_kl["regressions_detected"]))
+
+        # 2. Study 1 perplexity drift gate (> 3%)
+        s1_bad_ppl = copy.deepcopy(s1)
+        s1_bad_ppl["section4_numerical_quality"]["training_quality_matrix"][3]["val_ppl_mean"] = 48.0
+        rep_ppl = self.rr.evaluate_regression(base, lat, study1=s1_bad_ppl, study2=s2, require_studies=True)
+        self.assertEqual(rep_ppl["status"], "FAIL_REGRESSION")
+        self.assertTrue(any("ppl_rel=" in r for r in rep_ppl["regressions_detected"]))
+
+        # 3. Study 1 lossless gradient + loss-curve gates
+        s1_bad_lossless = copy.deepcopy(s1)
+        s1_bad_lossless["section4_numerical_quality"]["training_quality_matrix"][1]["grad_rel_l2_step0"] = 5e-4
+        s1_bad_lossless["section4_numerical_quality"]["training_quality_matrix"][1]["max_loss_curve_diff"] = 1e-3
+        rep_ll = self.rr.evaluate_regression(base, lat, study1=s1_bad_lossless, study2=s2, require_studies=True)
+        self.assertEqual(rep_ll["status"], "FAIL_REGRESSION")
+        self.assertEqual(len(rep_ll["regressions_detected"]), 2)
+
+        # 4. Study 2 KV token parity & KL gates (lossless requires 24/24, quantized requires >= 95% and KL <= 0.01)
+        s2_bad_tok = copy.deepcopy(s2)
+        for r in s2_bad_tok["section5_kv_validation"]["context_scaling_rows"]:
+            if r["context"] == 2048 and r["mode"] == "vramx_lossless_z2_z3":
+                r["gen_token_match"] = "23/24"
+            if r["context"] == 4096 and r["mode"] == "vramx_fp8_warm_cold":
+                r["logit_kl"] = 0.03
+                r["gen_token_match"] = "20/24"
+        rep_kv = self.rr.evaluate_regression(base, lat, study1=s1, study2=s2_bad_tok, require_studies=True)
+        self.assertEqual(rep_kv["status"], "FAIL_REGRESSION")
+        self.assertGreaterEqual(len(rep_kv["regressions_detected"]), 2)
+
+        # 5. 12k KV scaling peak VRAM regression (> +10%)
+        lat_bad_vram = copy.deepcopy(lat)
+        lat_bad_vram["long_context_kv_scaling"]["vramx_ai_peak_vram_mib"] = 220.0
+        rep_vram = self.rr.evaluate_regression(base, lat_bad_vram, study1=s1, study2=s2, require_studies=True)
+        self.assertEqual(rep_vram["status"], "FAIL_REGRESSION")
+        self.assertTrue(any("peak VRAM regressed" in r for r in rep_vram["regressions_detected"]))
 
 
 if __name__ == "__main__":
