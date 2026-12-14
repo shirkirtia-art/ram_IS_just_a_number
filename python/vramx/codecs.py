@@ -430,10 +430,10 @@ class CodecPolicyEngine:
         if pol == PrecisionPolicy.AUTO_ADAPTIVE:
             if meta.is_model_weight:
                 return CodecId.NF4_QUANT if stats.nbytes >= 65536 else CodecId.FP8_QUANT
-            if meta.is_activation or meta.is_kv_cache:
-                return CodecId.FP8_QUANT
-            if meta.is_optimizer_state:
+            if meta.is_activation:
                 return CodecId.INT8_QUANT
+            if meta.is_kv_cache or meta.is_optimizer_state:
+                return CodecId.FP8_QUANT
         return self.cost_model.should_compress_lossless(
             stats, tier, meta.access_freq, tier_pressure
         )

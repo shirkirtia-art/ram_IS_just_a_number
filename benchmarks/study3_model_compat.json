@@ -1,0 +1,63 @@
+{
+  "device": "cuda:0",
+  "ecosystem_packages": {
+    "transformers": {
+      "installed": false,
+      "usable": false,
+      "detail": "Not installed"
+    },
+    "safetensors": {
+      "installed": false,
+      "usable": false,
+      "detail": "Not installed"
+    },
+    "huggingface_hub": {
+      "installed": true,
+      "usable": true,
+      "version": "2.3.0"
+    },
+    "torchvision": {
+      "installed": true,
+      "usable": false,
+      "detail": "RuntimeError: operator torchvision::nms does not exist"
+    }
+  },
+  "huggingface_transformers_status": "UNVERIFIED LOCALLY: `transformers` and `safetensors` are not installed (and `torchvision` has a C++ operator ABI mismatch vs PyTorch 2.12.0+cu130). Hugging Face AutoModelForCausalLM / DynamicCache weight-streaming integration stays explicitly unverified until tested in a compatible HF environment.",
+  "verified_pytorch_architectures": [
+    {
+      "model": "PurePyTorchResNet (Conv+BN+Skip)",
+      "params_millions": 2.41,
+      "forward_passed": true,
+      "autograd_passed": true,
+      "step0_grad_rel_l2": 0.0001189,
+      "loss_diff": 7.4e-06,
+      "max_param_diff_vs_native": 0.0029841,
+      "post_train_eval_diff": 0.0006631,
+      "checkpoint_restore_diff": 0.0,
+      "status": "WARN_DRIFT"
+    },
+    {
+      "model": "nn.TransformerEncoder (4L MHA)",
+      "params_millions": 3.23,
+      "forward_passed": true,
+      "autograd_passed": true,
+      "step0_grad_rel_l2": 1.2e-07,
+      "loss_diff": 0.0,
+      "max_param_diff_vs_native": 0.0001339,
+      "post_train_eval_diff": 5.2e-05,
+      "checkpoint_restore_diff": 0.0,
+      "status": "VERIFIED"
+    },
+    {
+      "model": "PyTorch OffloadedCausalDecoder (4L GQA)",
+      "params_millions": 3.02,
+      "forward_passed": true,
+      "autograd_passed": true,
+      "generation_passed": true,
+      "kv_cache_tokens": 64,
+      "decode_tok_s": 730.2,
+      "checkpoint_restore_passed": true,
+      "status": "VERIFIED"
+    }
+  ]
+}

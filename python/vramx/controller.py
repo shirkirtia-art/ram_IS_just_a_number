@@ -599,7 +599,12 @@ class UnifiedMemoryController:
                 if pol == PrecisionPolicy.NF4_GROUPED and (metadata.is_model_weight or logical_bytes >= 65536):
                     qt = quantize_nf4(t_dev, group_size=max(2, metadata.quant_group_size))
                     cid = CodecId.NF4_QUANT
-                elif pol in (PrecisionPolicy.INT8_SYMMETRIC, PrecisionPolicy.INT8_PER_BLOCK) or metadata.is_optimizer_state:
+                elif pol == PrecisionPolicy.FP8_E4M3:
+                    qt = quantize_fp8(t_dev, group_size=0)
+                    cid = CodecId.FP8_QUANT
+                elif pol in (PrecisionPolicy.INT8_SYMMETRIC, PrecisionPolicy.INT8_PER_BLOCK) or (
+                    pol == PrecisionPolicy.AUTO_ADAPTIVE and metadata.is_optimizer_state
+                ):
                     qt = quantize_int8(t_dev, group_size=gs)
                     cid = CodecId.INT8_QUANT
                 else:

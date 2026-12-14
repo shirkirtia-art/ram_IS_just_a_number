@@ -1,0 +1,76 @@
+{
+  "git_head": "c67742a",
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 2050",
+    "compute_capability": "8.6",
+    "cuda": "13.0",
+    "pytorch": "2.12.0+cu130"
+  },
+  "checks": [
+    {
+      "area": "training::C. libvramx + Adaptive Lossless",
+      "baseline_step_ms": 93.28,
+      "latest_step_ms": 42.9,
+      "step_ms_delta_pct": -54.01,
+      "baseline_vram_mib": 199.05,
+      "latest_vram_mib": 199.05,
+      "vram_delta_pct": 0.0,
+      "max_param_diff": 1.5e-06
+    },
+    {
+      "area": "training::E. Complete VRAMX-AI",
+      "baseline_step_ms": 90.85,
+      "latest_step_ms": 29.71,
+      "step_ms_delta_pct": -67.3,
+      "baseline_vram_mib": 156.26,
+      "latest_vram_mib": 156.26,
+      "vram_delta_pct": 0.0,
+      "max_param_diff": 1.5e-06
+    },
+    {
+      "area": "inference::C. libvramx + Adaptive Lossless",
+      "baseline_tok_s": 156.1,
+      "latest_tok_s": 438.0,
+      "tok_s_delta_pct": 180.59,
+      "baseline_first_token_ms": 27.28,
+      "latest_first_token_ms": 19.38,
+      "first_token_delta_pct": -28.96,
+      "kv_comp_ratio": 1.0,
+      "out_cos_sim": 1.0
+    },
+    {
+      "area": "inference::D. libvramx + AI Quantization",
+      "baseline_tok_s": 75.9,
+      "latest_tok_s": 247.8,
+      "tok_s_delta_pct": 226.48,
+      "baseline_first_token_ms": 50.68,
+      "latest_first_token_ms": 30.71,
+      "first_token_delta_pct": -39.4,
+      "kv_comp_ratio": 3.0,
+      "out_cos_sim": 0.999973
+    },
+    {
+      "area": "inference::E. Complete VRAMX-AI",
+      "baseline_tok_s": 71.5,
+      "latest_tok_s": 242.0,
+      "tok_s_delta_pct": 238.46,
+      "baseline_first_token_ms": 55.88,
+      "latest_first_token_ms": 29.41,
+      "first_token_delta_pct": -47.37,
+      "kv_comp_ratio": 3.0,
+      "out_cos_sim": 0.999973
+    },
+    {
+      "area": "kv_12k_scaling",
+      "baseline_vram_mib": 182.38,
+      "latest_vram_mib": 176.27,
+      "vram_delta_pct": -3.35,
+      "baseline_ms": 1004.82,
+      "latest_ms": 496.25,
+      "elapsed_delta_pct": -50.61,
+      "vram_reduction_ratio": 4.45
+    }
+  ],
+  "regressions_detected": [],
+  "status": "PASS"
+}

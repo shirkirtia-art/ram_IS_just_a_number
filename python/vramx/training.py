@@ -89,6 +89,7 @@ class PagedAdamW(torch.optim.Optimizer):
         *,
         offload_tier: MemoryTier = MemoryTier.ZONE3_HOST_RAM,
         quantize_states: bool = False,
+        state_precision: PrecisionPolicy = PrecisionPolicy.FP8_E4M3,
         min_offload_bytes: int = 16384,
     ) -> None:
         if lr < 0.0:
@@ -104,6 +105,7 @@ class PagedAdamW(torch.optim.Optimizer):
         self.controller = controller or UnifiedMemoryController()
         self.offload_tier = offload_tier
         self.quantize_states = bool(quantize_states)
+        self.state_precision = state_precision
         self.min_offload_bytes = int(min_offload_bytes)
         self._state_ids: Dict[int, Tuple[int, int, int]] = {}  # id(param) -> (step, m_tid, v_tid)
         self.last_step_ms: float = 0.0
@@ -155,7 +157,7 @@ class PagedAdamW(torch.optim.Optimizer):
                 if pid not in self._state_ids:
                     zeros_m = torch.zeros_like(p, memory_format=torch.contiguous_format)
                     zeros_v = torch.zeros_like(p, memory_format=torch.contiguous_format)
-                    state_prec = PrecisionPolicy.INT8_PER_BLOCK if self.quantize_states else PrecisionPolicy.LOSSLESS_STRICT
+                    state_prec = self.state_precision if self.quantize_states else PrecisionPolicy.LOSSLESS_STRICT
                     m_meta = TensorMetadata(
                         role=TensorRole.OPTIMIZER_STATE,
                         lossless_required=not self.quantize_states,
