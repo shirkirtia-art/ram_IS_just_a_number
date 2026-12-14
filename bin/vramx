@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Standalone CLI launcher for VRAMX-AI."""
+
+import os
+import sys
+from pathlib import Path
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_PY_DIR = str(_REPO_ROOT / "python")
+if _PY_DIR not in sys.path:
+    sys.path.insert(0, _PY_DIR)
+
+from vramx.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,249 @@
+"""AI Training Memory Engine: PagedAdamW, activation offloading hooks & training telemetry."""
+
+from __future__ import annotations
+
+import math
+import time
+import weakref
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+
+import torch
+
+from .controller import UnifiedMemoryController
+from .metadata import MemoryTier, PrecisionPolicy, TensorMetadata, TensorRole, infer_role_from_name
+
+
+def ai_saved_tensors_hooks(
+    controller: UnifiedMemoryController,
+    *,
+    allow_lossy: bool = False,
+    precision_policy: PrecisionPolicy = PrecisionPolicy.LOSSLESS_STRICT,
+    preferred_tier: MemoryTier = MemoryTier.ZONE3_HOST_RAM,
+    min_bytes: int = 4096,
+):
+    """Autograd saved_tensors_hooks backed by UnifiedMemoryController (safe multi-unpack & GC cleanup)."""
+
+    class _Handle:
+        def __init__(self, tid: int) -> None:
+            self.tid = tid
+            self._finalizer = weakref.finalize(self, controller.free_tensor, tid)
+
+        def release(self) -> None:
+            self._finalizer()
+
+    def pack_hook(tensor: torch.Tensor) -> Tuple[str, Any]:
+        if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+            return ("raw", tensor)
+        if isinstance(tensor, torch.nn.Parameter):
+            return ("raw", tensor)
+        nbytes = int(tensor.numel() * tensor.element_size())
+        if nbytes < min_bytes:
+            return ("raw", tensor)
+
+        meta = TensorMetadata(
+            role=TensorRole.ACTIVATION,
+            lossless_required=not allow_lossy,
+            precision_policy=precision_policy if allow_lossy else PrecisionPolicy.LOSSLESS_STRICT,
+            dtype_str=str(tensor.dtype).replace("torch.", ""),
+            shape=tuple(int(s) for s in tensor.shape),
+        )
+        tid = controller.put_tensor(
+            tensor, metadata=meta, preferred_tier=preferred_tier, allow_lossy=allow_lossy
+        )
+        return ("vxai", _Handle(tid), str(tensor.device))
+
+    def unpack_hook(packed: Tuple[Any, ...]) -> torch.Tensor:
+        if packed[0] == "raw":
+            return packed[1]
+        _, handle, dev_str = packed
+        return controller.get_tensor(handle.tid, device=dev_str)
+
+    return torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook)
+
+
+class PagedAdamW(torch.optim.Optimizer):
+    """AdamW optimizer keeping momentum/variance states offloaded in UnifiedMemoryController.
+
+    Matches PyTorch torch.optim.AdamW numerics by default (lossless_required=True) while
+    streaming optimizer states onto GPU parameter-by-parameter so large optimizer states
+    do not stay pinned inside limited VRAM.
+    """
+
+    def __init__(
+        self,
+        params: Iterable[torch.nn.Parameter],
+        controller: Optional[UnifiedMemoryController] = None,
+        lr: float = 1e-3,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 1e-2,
+        *,
+        offload_tier: MemoryTier = MemoryTier.ZONE3_HOST_RAM,
+        quantize_states: bool = False,
+    ) -> None:
+        if lr < 0.0:
+            raise ValueError(f"Invalid learning rate: {lr}")
+        if eps < 0.0:
+            raise ValueError(f"Invalid epsilon value: {eps}")
+        if not 0.0 <= betas[0] < 1.0 or not 0.0 <= betas[1] < 1.0:
+            raise ValueError(f"Invalid beta parameters: {betas}")
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        super().__init__(params, defaults)
+
+        self._owns_controller = controller is None
+        self.controller = controller or UnifiedMemoryController()
+        self.offload_tier = offload_tier
+        self.quantize_states = bool(quantize_states)
+        self._state_ids: Dict[int, Tuple[int, int, int]] = {}  # id(param) -> (step, m_tid, v_tid)
+        self.last_step_ms: float = 0.0
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Callable[[], float]] = None) -> Optional[float]:
+        t0 = time.perf_counter()
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = group["lr"]
+            beta1, beta2 = group["betas"]
+            eps = group["eps"]
+            wd = group["weight_decay"]
+
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                if grad.is_sparse:
+                    raise RuntimeError("PagedAdamW does not support sparse gradients")
+
+                pid = id(p)
+                dev = str(p.device)
+                if pid not in self._state_ids:
+                    zeros_m = torch.zeros_like(p, memory_format=torch.contiguous_format)
+                    zeros_v = torch.zeros_like(p, memory_format=torch.contiguous_format)
+                    m_meta = TensorMetadata(
+                        role=TensorRole.OPTIMIZER_STATE,
+                        lossless_required=not self.quantize_states,
+                        precision_policy=PrecisionPolicy.INT8_PER_BLOCK
+                        if self.quantize_states
+                        else PrecisionPolicy.LOSSLESS_STRICT,
+                        dtype_str=str(p.dtype).replace("torch.", ""),
+                        shape=tuple(int(s) for s in p.shape),
+                        name=f"opt_m_{pid}",
+                    )
+                    v_meta = TensorMetadata(
+                        role=TensorRole.OPTIMIZER_STATE,
+                        lossless_required=not self.quantize_states,
+                        precision_policy=PrecisionPolicy.INT8_PER_BLOCK
+                        if self.quantize_states
+                        else PrecisionPolicy.LOSSLESS_STRICT,
+                        dtype_str=str(p.dtype).replace("torch.", ""),
+                        shape=tuple(int(s) for s in p.shape),
+                        name=f"opt_v_{pid}",
+                    )
+                    m_tid = self.controller.put_tensor(
+                        zeros_m,
+                        metadata=m_meta,
+                        preferred_tier=self.offload_tier,
+                        allow_lossy=self.quantize_states,
+                    )
+                    v_tid = self.controller.put_tensor(
+                        zeros_v,
+                        metadata=v_meta,
+                        preferred_tier=self.offload_tier,
+                        allow_lossy=self.quantize_states,
+                    )
+                    self._state_ids[pid] = (0, m_tid, v_tid)
+
+                step_num, m_tid, v_tid = self._state_ids[pid]
+                step_num += 1
+
+                # Materialize only this parameter's m and v onto GPU for the update
+                exp_avg = self.controller.get_tensor(m_tid, device=dev)
+                exp_avg_sq = self.controller.get_tensor(v_tid, device=dev)
+
+                if wd != 0.0:
+                    p.mul_(1.0 - lr * wd)
+
+                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+
+                bias_correction1 = 1.0 - beta1 ** step_num
+                bias_correction2 = 1.0 - beta2 ** step_num
+                denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
+                step_size = lr / bias_correction1
+                p.addcdiv_(exp_avg, denom, value=-step_size)
+
+                # Update offloaded state in controller and immediately release GPU copies
+                self.controller.free_tensor(m_tid)
+                self.controller.free_tensor(v_tid)
+                state_prec = PrecisionPolicy.INT8_PER_BLOCK if self.quantize_states else PrecisionPolicy.LOSSLESS_STRICT
+                m_meta = TensorMetadata(
+                    role=TensorRole.OPTIMIZER_STATE,
+                    lossless_required=not self.quantize_states,
+                    precision_policy=state_prec,
+                    dtype_str=str(p.dtype).replace("torch.", ""),
+                    shape=tuple(int(s) for s in p.shape),
+                    name=f"opt_m_{pid}",
+                )
+                v_meta = TensorMetadata(
+                    role=TensorRole.OPTIMIZER_STATE,
+                    lossless_required=not self.quantize_states,
+                    precision_policy=state_prec,
+                    dtype_str=str(p.dtype).replace("torch.", ""),
+                    shape=tuple(int(s) for s in p.shape),
+                    name=f"opt_v_{pid}",
+                )
+                new_m_tid = self.controller.put_tensor(
+                    exp_avg,
+                    metadata=m_meta,
+                    preferred_tier=self.offload_tier,
+                    allow_lossy=self.quantize_states,
+                )
+                new_v_tid = self.controller.put_tensor(
+                    exp_avg_sq,
+                    metadata=v_meta,
+                    preferred_tier=self.offload_tier,
+                    allow_lossy=self.quantize_states,
+                )
+                self._state_ids[pid] = (step_num, new_m_tid, new_v_tid)
+                self.state[p]["step"] = step_num
+                del exp_avg, exp_avg_sq
+
+        self.last_step_ms = (time.perf_counter() - t0) * 1000.0
+        return loss
+
+    def close(self) -> None:
+        for _, m_tid, v_tid in self._state_ids.values():
+            self.controller.free_tensor(m_tid)
+            self.controller.free_tensor(v_tid)
+        self._state_ids.clear()
+        if self._owns_controller:
+            self.controller.close()
+
+
+@dataclass
+class TrainingTelemetry:
+    steps: int = 0
+    total_step_ms: float = 0.0
+    peak_vram_bytes: int = 0
+    last_loss: float = 0.0
+    history: List[Dict[str, float]] = field(default_factory=list)
+
+    def record_step(self, loss_val: float, step_ms: float) -> None:
+        self.steps += 1
+        self.total_step_ms += step_ms
+        self.last_loss = loss_val
+        peak = int(torch.cuda.max_memory_allocated()) if torch.cuda.is_available() else 0
+        self.peak_vram_bytes = max(self.peak_vram_bytes, peak)
+        self.history.append(
+            {
+                "step": float(self.steps),
+                "loss": loss_val,
+                "step_ms": step_ms,
+                "peak_vram_mib": peak / (1024.0 * 1024.0),
+            }
+        )

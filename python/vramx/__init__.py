@@ -8,7 +8,7 @@ import math
 import os
 import weakref
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, Optional, Sequence, Tuple, Union
 
 try:
     import torch
@@ -283,7 +283,14 @@ class Runtime:
         device_id: int = 0,
         enable_native_fast_path: bool = True,
         use_primary_context: bool = True,
+        mode: str = "adaptive",
+        ai_config: Optional[Any] = None,
     ) -> None:
+        valid_modes = {"adaptive", "lossless", "native_fast"}
+        norm_mode = str(mode).strip().lower()
+        if norm_mode not in valid_modes:
+            raise ValueError(f"Unsupported mode {mode!r}; expected one of {sorted(valid_modes)}")
+        self.mode = norm_mode
         if use_primary_context and torch is not None and torch.cuda.is_available():
             # Ensure PyTorch initializes the CUDA primary context on device_id before retaining
             with torch.cuda.device(device_id):
@@ -318,6 +325,23 @@ class Runtime:
         self._device_id = int(device_id)
         self._closed = False
         self._finalizer = weakref.finalize(self, _destroy_runtime_handle, self._lib, handle)
+        self._ai_config: Optional[Any] = ai_config
+        self._ai_controller: Optional[Any] = None
+        self._training_settings: Dict[str, Any] = {
+            "activation_offloading": True,
+            "optimizer_offloading": True,
+            "mixed_precision": False,
+            "allow_lossy_activations": False,
+        }
+        self._inference_settings: Dict[str, Any] = {
+            "kv_cache_compression": True,
+            "adaptive_prefetching": True,
+            "recent_kv_tokens": 32,
+            "warm_kv_tokens": 128,
+            "kv_precision": "fp16",
+        }
+        if ai_config is not None:
+            self.enable_ai_optimization(ai_config)
 
     @property
     def handle(self) -> ctypes.c_void_p:
@@ -354,8 +378,221 @@ class Runtime:
             "io_uring_active": bool(st.io_uring_active),
         }
 
+    def device_info(self) -> Dict[str, Any]:
+        """Query live GPU topology and runtime capabilities without hardcoded assumptions."""
+        info: Dict[str, Any] = {
+            "device_id": self._device_id,
+            "mode": self.mode,
+            "cuda_available": bool(torch is not None and torch.cuda.is_available()),
+        }
+        if torch is not None and torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(self._device_id)
+            free_b, total_b = torch.cuda.mem_get_info(self._device_id)
+            info.update({
+                "name": str(props.name),
+                "compute_capability": f"{props.major}.{props.minor}",
+                "total_vram_bytes": int(total_b),
+                "free_vram_bytes": int(free_b),
+                "multi_processor_count": int(props.multi_processor_count),
+            })
+        return info
+
+    @property
+    def ai_controller(self) -> Any:
+        if self._ai_controller is None:
+            return self.enable_ai_optimization(self._ai_config)
+        return self._ai_controller
+
+    def enable_ai_optimization(self, config: Optional[Any] = None) -> Any:
+        """Enable the 4-tier AI memory controller with hardware-scaled defaults."""
+        if torch is None:
+            raise RuntimeError("PyTorch is required for VRAMX-AI optimization")
+        from .config import VramxAIConfig
+        from .controller import UnifiedMemoryController
+        from .scheduler import EvictionPolicy
+
+        if config is None:
+            if self._ai_config is None:
+                # Dynamically derive conservative defaults from observed GPU memory instead of hardcoding.
+                cfg = VramxAIConfig(mode=self.mode)
+                if torch.cuda.is_available():
+                    total_mb = int(torch.cuda.get_device_properties(self._device_id).total_memory // (1024 ** 2))
+                    cfg.zone1_mb = max(128, min(2048, int(total_mb * 0.25)))
+                    cfg.zone2_mb = max(256, min(4096, int(total_mb * 0.35)))
+                self._ai_config = cfg
+        else:
+            self._ai_config = config
+
+        cfg = self._ai_config
+        if self._ai_controller is None:
+            ev_policy = EvictionPolicy(cfg.eviction_policy.strip().lower())
+            self._ai_controller = UnifiedMemoryController(
+                zone1_budget_bytes=int(cfg.zone1_mb) * 1024 * 1024,
+                zone2_budget_bytes=int(cfg.zone2_mb) * 1024 * 1024,
+                host_budget_bytes=int(cfg.zone3_mb) * 1024 * 1024,
+                ssd_budget_bytes=int(cfg.zone4_mb) * 1024 * 1024,
+                eviction_policy=ev_policy,
+                verify_integrity=bool(cfg.verify_integrity),
+                vramx_runtime=self,
+                device_id=self._device_id,
+            )
+            self._training_settings.update({
+                "activation_offloading": bool(cfg.activation_offloading),
+                "optimizer_offloading": bool(cfg.optimizer_offloading),
+                "mixed_precision": bool(cfg.mixed_precision),
+            })
+            self._inference_settings.update({
+                "kv_cache_compression": bool(cfg.kv_cache_compression),
+                "adaptive_prefetching": bool(cfg.adaptive_prefetching),
+                "recent_kv_tokens": int(cfg.recent_kv_tokens),
+                "warm_kv_tokens": int(cfg.warm_kv_tokens),
+                "kv_precision": str(cfg.default_precision),
+            })
+        return self._ai_controller
+
+    def configure_training(
+        self,
+        *,
+        activation_offloading: bool = True,
+        optimizer_offloading: bool = True,
+        mixed_precision: bool = False,
+        allow_lossy_activations: bool = False,
+    ) -> Dict[str, Any]:
+        """Configure AI training offloading policies on the unified memory controller."""
+        self.enable_ai_optimization()
+        if allow_lossy_activations and self.mode == "lossless":
+            raise ValueError("Cannot enable lossy activations while Runtime mode='lossless'")
+        self._training_settings = {
+            "activation_offloading": bool(activation_offloading),
+            "optimizer_offloading": bool(optimizer_offloading),
+            "mixed_precision": bool(mixed_precision),
+            "allow_lossy_activations": bool(allow_lossy_activations),
+        }
+        if self._ai_config is not None:
+            self._ai_config.activation_offloading = bool(activation_offloading)
+            self._ai_config.optimizer_offloading = bool(optimizer_offloading)
+            self._ai_config.mixed_precision = bool(mixed_precision)
+        return dict(self._training_settings)
+
+    def configure_inference(
+        self,
+        *,
+        kv_cache_compression: bool = True,
+        adaptive_prefetching: bool = True,
+        recent_kv_tokens: int = 32,
+        warm_kv_tokens: int = 128,
+        kv_precision: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Configure LLM inference KV-cache residency and prefetch settings."""
+        self.enable_ai_optimization()
+        resolved_prec = kv_precision or self._inference_settings.get("kv_precision", "fp16")
+        if self.mode == "lossless" and str(resolved_prec).lower() in ("int8", "int8_per_block", "fp8", "fp8_e4m3", "nf4", "nf4_grouped"):
+            raise ValueError("Lossy KV precision cannot be configured when Runtime mode='lossless'")
+        self._inference_settings = {
+            "kv_cache_compression": bool(kv_cache_compression),
+            "adaptive_prefetching": bool(adaptive_prefetching),
+            "recent_kv_tokens": int(recent_kv_tokens),
+            "warm_kv_tokens": int(warm_kv_tokens),
+            "kv_precision": str(resolved_prec),
+        }
+        if self._ai_config is not None:
+            self._ai_config.kv_cache_compression = bool(kv_cache_compression)
+            self._ai_config.adaptive_prefetching = bool(adaptive_prefetching)
+            self._ai_config.recent_kv_tokens = int(recent_kv_tokens)
+            self._ai_config.warm_kv_tokens = int(warm_kv_tokens)
+        return dict(self._inference_settings)
+
+    def ai_saved_tensors_hooks(self, *, min_bytes: int = 4096):
+        """Return AI-aware autograd activation offloading context using current training policy."""
+        from .metadata import MemoryTier, PrecisionPolicy
+        from .training import ai_saved_tensors_hooks
+
+        ctrl = self.ai_controller
+        allow_lossy = bool(self._training_settings.get("allow_lossy_activations", False)) and self.mode != "lossless"
+        prec = PrecisionPolicy.AUTO_ADAPTIVE if allow_lossy else PrecisionPolicy.LOSSLESS_STRICT
+        return ai_saved_tensors_hooks(
+            ctrl,
+            allow_lossy=allow_lossy,
+            precision_policy=prec,
+            preferred_tier=MemoryTier.ZONE3_HOST_RAM,
+            min_bytes=min_bytes,
+        )
+
+    def create_optimizer(
+        self,
+        params: Iterable[Any],
+        *,
+        lr: float = 1e-3,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 1e-2,
+        quantize_states: bool = False,
+    ) -> Any:
+        """Create a PagedAdamW optimizer wired into this Runtime's UnifiedMemoryController."""
+        from .training import PagedAdamW
+
+        ctrl = self.ai_controller
+        if quantize_states and self.mode == "lossless":
+            raise ValueError("Cannot quantize optimizer states when Runtime mode='lossless'")
+        return PagedAdamW(
+            params,
+            controller=ctrl,
+            lr=lr,
+            betas=betas,
+            eps=eps,
+            weight_decay=weight_decay,
+            quantize_states=quantize_states,
+        )
+
+    def create_kv_cache(self, num_layers: int, *, block_size: int = 16) -> Any:
+        """Create a PagedKVCache configured from runtime inference settings."""
+        from .kv_cache import PagedKVCache
+        from .metadata import PrecisionPolicy
+
+        ctrl = self.ai_controller
+        prec_str = str(self._inference_settings.get("kv_precision", "fp16")).lower()
+        prec_map = {
+            "fp16": PrecisionPolicy.LOSSLESS_STRICT,
+            "fp32": PrecisionPolicy.LOSSLESS_STRICT,
+            "lossless": PrecisionPolicy.LOSSLESS_STRICT,
+            "int8": PrecisionPolicy.INT8_PER_BLOCK,
+            "int8_per_block": PrecisionPolicy.INT8_PER_BLOCK,
+            "fp8": PrecisionPolicy.FP8_E4M3,
+            "fp8_e4m3": PrecisionPolicy.FP8_E4M3,
+            "nf4": PrecisionPolicy.NF4_GROUPED,
+            "nf4_grouped": PrecisionPolicy.NF4_GROUPED,
+        }
+        policy = prec_map.get(prec_str, PrecisionPolicy.LOSSLESS_STRICT)
+        allow_lossy = (policy != PrecisionPolicy.LOSSLESS_STRICT) and self.mode != "lossless"
+        return PagedKVCache(
+            num_layers=num_layers,
+            controller=ctrl,
+            block_size=block_size,
+            recent_tokens=int(self._inference_settings.get("recent_kv_tokens", 32)),
+            warm_tokens=int(self._inference_settings.get("warm_kv_tokens", 128)),
+            kv_quant_policy=policy if allow_lossy else PrecisionPolicy.LOSSLESS_STRICT,
+            allow_lossy_warm_cold=allow_lossy,
+            device=f"cuda:{self._device_id}" if (torch is not None and torch.cuda.is_available()) else "cpu",
+        )
+
+    def ai_stats(self) -> Dict[str, Any]:
+        """Combined C runtime + VRAMX-AI 4-tier controller observability snapshot."""
+        out: Dict[str, Any] = {
+            "device": self.device_info(),
+            "c_runtime": self.stats(),
+            "training_config": dict(self._training_settings),
+            "inference_config": dict(self._inference_settings),
+            "ai_enabled": self._ai_controller is not None,
+        }
+        if self._ai_controller is not None:
+            out["controller"] = self._ai_controller.stats()
+        return out
+
     def close(self) -> None:
         if not self._closed:
+            if self._ai_controller is not None:
+                self._ai_controller.close()
+                self._ai_controller = None
             self._closed = True
             self._finalizer()
             self._handle = ctypes.c_void_p(None)
@@ -601,6 +838,35 @@ else:  # pragma: no cover
         raise RuntimeError("PyTorch is required for offload_module")
 
 
+from .config import VramxAIConfig, ZoneConfig
+from .metadata import (
+    MemoryTier,
+    PrecisionPolicy,
+    TensorMetadata,
+    TensorRole,
+    default_metadata_for_role,
+    infer_role_from_name,
+)
+from .scheduler import EvictionPolicy, EvictionScheduler, PrefetchScheduler, TrackedObjectState
+
+if torch is not None:
+    from .codecs import CodecId, CodecPolicyEngine, CodecTelemetry, CompressedBlob, DataStats, analyze_tensor
+    from .controller import TensorRecord, UnifiedMemoryController, Zone4DiskStore
+    from .inference import LLMInferenceEngine, OffloadedCausalAttentionBlock
+    from .kv_cache import KVBlockRef, PagedKVCache
+    from .quantization import (
+        QuantMetadata,
+        QuantizedTensor,
+        dequantize_fp8,
+        dequantize_int8,
+        dequantize_nf4,
+        measure_reconstruction_error,
+        quantize_fp8,
+        quantize_int8,
+        quantize_nf4,
+    )
+    from .training import PagedAdamW, TrainingTelemetry, ai_saved_tensors_hooks
+
 __all__ = [
     "Runtime",
     "VramxBuffer",
@@ -609,6 +875,43 @@ __all__ = [
     "allocate",
     "saved_tensors_hooks",
     "offload_module",
+    "VramxAIConfig",
+    "ZoneConfig",
+    "TensorRole",
+    "MemoryTier",
+    "PrecisionPolicy",
+    "TensorMetadata",
+    "infer_role_from_name",
+    "default_metadata_for_role",
+    "EvictionPolicy",
+    "EvictionScheduler",
+    "PrefetchScheduler",
+    "TrackedObjectState",
+    "CodecId",
+    "CodecPolicyEngine",
+    "CodecTelemetry",
+    "CompressedBlob",
+    "DataStats",
+    "analyze_tensor",
+    "Zone4DiskStore",
+    "TensorRecord",
+    "UnifiedMemoryController",
+    "PagedAdamW",
+    "TrainingTelemetry",
+    "ai_saved_tensors_hooks",
+    "KVBlockRef",
+    "PagedKVCache",
+    "OffloadedCausalAttentionBlock",
+    "LLMInferenceEngine",
+    "QuantMetadata",
+    "QuantizedTensor",
+    "quantize_int8",
+    "dequantize_int8",
+    "quantize_fp8",
+    "dequantize_fp8",
+    "quantize_nf4",
+    "dequantize_nf4",
+    "measure_reconstruction_error",
     "VRAMX_DOMAIN_U32",
     "VRAMX_DOMAIN_I32",
     "VRAMX_DOMAIN_F32",
