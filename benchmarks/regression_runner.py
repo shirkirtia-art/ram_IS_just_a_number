@@ -779,7 +779,8 @@ def main(argv: List[str] | None = None) -> int:
     if args.verify_report:
         return _verify_saved_report()
 
-    env = dict(**os.environ, PYTHONPATH=str(ROOT / "python"))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(ROOT / "python")
     if args.run_bench or args.run_all:
         rc = subprocess.call([sys.executable, str(BENCH_DIR / "bench_vramx_ai.py")], cwd=str(ROOT), env=env)
         if rc != 0:
