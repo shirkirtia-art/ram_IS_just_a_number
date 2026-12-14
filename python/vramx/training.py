@@ -32,6 +32,8 @@ def ai_saved_tensors_hooks(
         def release(self) -> None:
             self._finalizer()
 
+    packed_tids: List[int] = []
+
     def pack_hook(tensor: torch.Tensor) -> Tuple[str, Any]:
         if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
             return ("raw", tensor)
@@ -51,13 +53,19 @@ def ai_saved_tensors_hooks(
         tid = controller.put_tensor(
             tensor, metadata=meta, preferred_tier=preferred_tier, allow_lossy=allow_lossy
         )
+        packed_tids.append(tid)
         return ("vxai", _Handle(tid), str(tensor.device))
 
     def unpack_hook(packed: Tuple[Any, ...]) -> torch.Tensor:
         if packed[0] == "raw":
             return packed[1]
         _, handle, dev_str = packed
-        return controller.get_tensor(handle.tid, device=dev_str)
+        out = controller.get_tensor(handle.tid, device=dev_str)
+        if len(packed_tids) >= 2 and packed_tids[-1] == handle.tid:
+            packed_tids.pop()
+            if packed_tids:
+                controller.prefetch(packed_tids[-1])
+        return out
 
     return torch.autograd.graph.saved_tensors_hooks(pack_hook, unpack_hook)
 
@@ -81,6 +89,7 @@ class PagedAdamW(torch.optim.Optimizer):
         *,
         offload_tier: MemoryTier = MemoryTier.ZONE3_HOST_RAM,
         quantize_states: bool = False,
+        min_offload_bytes: int = 16384,
     ) -> None:
         if lr < 0.0:
             raise ValueError(f"Invalid learning rate: {lr}")
@@ -95,6 +104,7 @@ class PagedAdamW(torch.optim.Optimizer):
         self.controller = controller or UnifiedMemoryController()
         self.offload_tier = offload_tier
         self.quantize_states = bool(quantize_states)
+        self.min_offload_bytes = int(min_offload_bytes)
         self._state_ids: Dict[int, Tuple[int, int, int]] = {}  # id(param) -> (step, m_tid, v_tid)
         self.last_step_ms: float = 0.0
 
@@ -111,25 +121,45 @@ class PagedAdamW(torch.optim.Optimizer):
             beta1, beta2 = group["betas"]
             eps = group["eps"]
             wd = group["weight_decay"]
+            active_params = [p for p in group["params"] if p.grad is not None]
 
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
+            for idx, p in enumerate(active_params):
                 grad = p.grad
+                assert grad is not None
                 if grad.is_sparse:
                     raise RuntimeError("PagedAdamW does not support sparse gradients")
+
+                nbytes = int(p.numel() * p.element_size())
+                if nbytes < self.min_offload_bytes:
+                    st = self.state[p]
+                    if not st:
+                        st["step"] = 0
+                        st["exp_avg"] = torch.zeros_like(p, memory_format=torch.contiguous_format)
+                        st["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.contiguous_format)
+                    st["step"] += 1
+                    step_num = int(st["step"])
+                    exp_avg = st["exp_avg"]
+                    exp_avg_sq = st["exp_avg_sq"]
+                    if wd != 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+                    bc1 = 1.0 - beta1 ** step_num
+                    bc2 = 1.0 - beta2 ** step_num
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bc2)).add_(eps)
+                    p.addcdiv_(exp_avg, denom, value=-(lr / bc1))
+                    continue
 
                 pid = id(p)
                 dev = str(p.device)
                 if pid not in self._state_ids:
                     zeros_m = torch.zeros_like(p, memory_format=torch.contiguous_format)
                     zeros_v = torch.zeros_like(p, memory_format=torch.contiguous_format)
+                    state_prec = PrecisionPolicy.INT8_PER_BLOCK if self.quantize_states else PrecisionPolicy.LOSSLESS_STRICT
                     m_meta = TensorMetadata(
                         role=TensorRole.OPTIMIZER_STATE,
                         lossless_required=not self.quantize_states,
-                        precision_policy=PrecisionPolicy.INT8_PER_BLOCK
-                        if self.quantize_states
-                        else PrecisionPolicy.LOSSLESS_STRICT,
+                        precision_policy=state_prec,
                         dtype_str=str(p.dtype).replace("torch.", ""),
                         shape=tuple(int(s) for s in p.shape),
                         name=f"opt_m_{pid}",
@@ -137,9 +167,7 @@ class PagedAdamW(torch.optim.Optimizer):
                     v_meta = TensorMetadata(
                         role=TensorRole.OPTIMIZER_STATE,
                         lossless_required=not self.quantize_states,
-                        precision_policy=PrecisionPolicy.INT8_PER_BLOCK
-                        if self.quantize_states
-                        else PrecisionPolicy.LOSSLESS_STRICT,
+                        precision_policy=state_prec,
                         dtype_str=str(p.dtype).replace("torch.", ""),
                         shape=tuple(int(s) for s in p.shape),
                         name=f"opt_v_{pid}",
@@ -161,9 +189,15 @@ class PagedAdamW(torch.optim.Optimizer):
                 step_num, m_tid, v_tid = self._state_ids[pid]
                 step_num += 1
 
-                # Materialize only this parameter's m and v onto GPU for the update
+                # Materialize current parameter states while scheduling async lookahead prefetch for next param
                 exp_avg = self.controller.get_tensor(m_tid, device=dev)
                 exp_avg_sq = self.controller.get_tensor(v_tid, device=dev)
+                if idx + 1 < len(active_params):
+                    next_pid = id(active_params[idx + 1])
+                    nxt = self._state_ids.get(next_pid)
+                    if nxt is not None:
+                        self.controller.prefetch(nxt[1])
+                        self.controller.prefetch(nxt[2])
 
                 if wd != 0.0:
                     p.mul_(1.0 - lr * wd)
@@ -177,39 +211,12 @@ class PagedAdamW(torch.optim.Optimizer):
                 step_size = lr / bias_correction1
                 p.addcdiv_(exp_avg, denom, value=-step_size)
 
-                # Update offloaded state in controller and immediately release GPU copies
-                self.controller.free_tensor(m_tid)
-                self.controller.free_tensor(v_tid)
-                state_prec = PrecisionPolicy.INT8_PER_BLOCK if self.quantize_states else PrecisionPolicy.LOSSLESS_STRICT
-                m_meta = TensorMetadata(
-                    role=TensorRole.OPTIMIZER_STATE,
-                    lossless_required=not self.quantize_states,
-                    precision_policy=state_prec,
-                    dtype_str=str(p.dtype).replace("torch.", ""),
-                    shape=tuple(int(s) for s in p.shape),
-                    name=f"opt_m_{pid}",
-                )
-                v_meta = TensorMetadata(
-                    role=TensorRole.OPTIMIZER_STATE,
-                    lossless_required=not self.quantize_states,
-                    precision_policy=state_prec,
-                    dtype_str=str(p.dtype).replace("torch.", ""),
-                    shape=tuple(int(s) for s in p.shape),
-                    name=f"opt_v_{pid}",
-                )
-                new_m_tid = self.controller.put_tensor(
-                    exp_avg,
-                    metadata=m_meta,
-                    preferred_tier=self.offload_tier,
-                    allow_lossy=self.quantize_states,
-                )
-                new_v_tid = self.controller.put_tensor(
-                    exp_avg_sq,
-                    metadata=v_meta,
-                    preferred_tier=self.offload_tier,
-                    allow_lossy=self.quantize_states,
-                )
-                self._state_ids[pid] = (step_num, new_m_tid, new_v_tid)
+                comp_ev = torch.cuda.Event() if p.is_cuda else None
+                if comp_ev is not None:
+                    comp_ev.record(torch.cuda.current_stream(p.device))
+                self.controller.update_tensor(m_tid, exp_avg, assume_nonzero=True, compute_event=comp_ev)
+                self.controller.update_tensor(v_tid, exp_avg_sq, assume_nonzero=True, compute_event=comp_ev)
+                self._state_ids[pid] = (step_num, m_tid, v_tid)
                 self.state[p]["step"] = step_num
                 del exp_avg, exp_avg_sq
 

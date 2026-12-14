@@ -50,6 +50,7 @@ class TensorMetadata:
     is_recent_token: bool = True
     quant_group_size: int = 64
     priority_boost: float = 0.0
+    assume_nonzero: bool = False
     tags: Tuple[str, ...] = field(default_factory=tuple)
 
     @property

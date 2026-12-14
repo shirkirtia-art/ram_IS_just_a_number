@@ -14,11 +14,71 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 
 from .codecs import CodecId, CodecPolicyEngine, CompressedBlob, analyze_tensor
-from .metadata import MemoryTier, TensorMetadata, TensorRole, default_metadata_for_role
-from .quantization import QuantMetadata, QuantizedTensor, dequantize_fp8, dequantize_int8, dequantize_nf4
+from .metadata import MemoryTier, PrecisionPolicy, TensorMetadata, TensorRole, default_metadata_for_role
+from .quantization import (
+    QuantMetadata,
+    QuantizedTensor,
+    dequantize_fp8,
+    dequantize_int8,
+    dequantize_nf4,
+    quantize_fp8,
+    quantize_int8,
+    quantize_nf4,
+)
 from .scheduler import EvictionPolicy, EvictionScheduler, PrefetchScheduler, TrackedObjectState
 
 _DISK_MAGIC = b"VXZ4"
+
+
+class PinnedHostPool:
+    """Stream-safe reusable pool of page-locked (cudaHostAlloc) host byte slabs."""
+
+    def __init__(self, max_cached_bytes: int = 256 * (1024 ** 2)) -> None:
+        self.max_cached_bytes = int(max_cached_bytes)
+        self._buckets: Dict[int, List[Tuple[torch.Tensor, Optional[Any]]]] = {}
+        self._cached_bytes = 0
+        self._lock = threading.Lock()
+        self.allocs = 0
+        self.reuses = 0
+
+    @staticmethod
+    def _bucket_size(nbytes: int) -> int:
+        if nbytes <= 4096:
+            return 4096
+        align = 4096 if nbytes < 262144 else 65536
+        return ((nbytes + align - 1) // align) * align
+
+    def acquire(self, nbytes: int, *, wait_on_stream: Optional[Any] = None) -> torch.Tensor:
+        sz = self._bucket_size(max(1, int(nbytes)))
+        with self._lock:
+            lst = self._buckets.get(sz)
+            if lst:
+                buf, ev = lst.pop()
+                self._cached_bytes -= sz
+                self.reuses += 1
+                if ev is not None and torch.cuda.is_available():
+                    if wait_on_stream is not None:
+                        wait_on_stream.wait_event(ev)
+                    else:
+                        ev.synchronize()
+                return buf
+        self.allocs += 1
+        return torch.empty((sz,), dtype=torch.uint8, pin_memory=torch.cuda.is_available())
+
+    def release(self, backing: Optional[torch.Tensor], *, ready_event: Optional[Any] = None) -> None:
+        if backing is None:
+            return
+        sz = int(backing.numel())
+        with self._lock:
+            if self._cached_bytes + sz > self.max_cached_bytes:
+                return
+            self._buckets.setdefault(sz, []).append((backing, ready_event))
+            self._cached_bytes += sz
+
+    def clear(self) -> None:
+        with self._lock:
+            self._buckets.clear()
+            self._cached_bytes = 0
 
 
 @dataclass
@@ -43,6 +103,12 @@ class TensorRecord:
     gpu_quant: Optional[QuantizedTensor] = None
     vramx_buf: Optional[Any] = None
     host_blob: Optional[CompressedBlob] = None
+    pinned_host: Optional[torch.Tensor] = None
+    pinned_backing: Optional[torch.Tensor] = None
+    pinned_quant_meta: Optional[QuantMetadata] = None
+    pinned_scales: Optional[torch.Tensor] = None
+    d2h_event: Optional[Any] = None
+    h2d_event: Optional[Any] = None
     disk_entry: Optional[_DiskEntry] = None
 
 
@@ -231,6 +297,10 @@ class UnifiedMemoryController:
         self._prefetch_stream: Optional[torch.cuda.Stream] = (
             torch.cuda.Stream(device=self.device_id) if torch.cuda.is_available() else None
         )
+        self._d2h_stream: Optional[torch.cuda.Stream] = (
+            torch.cuda.Stream(device=self.device_id) if torch.cuda.is_available() else None
+        )
+        self.pinned_pool = PinnedHostPool(max_cached_bytes=min(host_budget_bytes, 512 * (1024 ** 2)))
         self._prefetched_ready: Dict[int, torch.Tensor] = {}
 
         self.h2d_bytes = 0
@@ -296,8 +366,10 @@ class UnifiedMemoryController:
 
         if tensor_id in self._prefetched_ready:
             out = self._prefetched_ready.pop(tensor_id)
-            if self._prefetch_stream is not None:
-                torch.cuda.current_stream(out.device).wait_stream(self._prefetch_stream)
+            if self._prefetch_stream is not None and out.is_cuda:
+                cur_st = torch.cuda.current_stream(out.device)
+                cur_st.wait_stream(self._prefetch_stream)
+                out.record_stream(cur_st)
             if promote_to_zone1 and rec.tier != MemoryTier.ZONE1_HOT_GPU:
                 self._promote_record_to_zone1(rec, out)
             self._schedule_prefetch_list(preds)
@@ -315,7 +387,18 @@ class UnifiedMemoryController:
         if rec.tier == target_tier:
             return rec
         src_tier = rec.tier
-        tensor = self._materialize_record(rec, rec.device_str)
+        # Avoid unnecessary GPU roundtrip when demoting Zone 3 -> Zone 4 SSD
+        if src_tier == MemoryTier.ZONE3_HOST_RAM and target_tier == MemoryTier.ZONE4_SSD:
+            if rec.pinned_host is not None and rec.pinned_quant_meta is None:
+                if rec.d2h_event is not None and torch.cuda.is_available():
+                    rec.d2h_event.synchronize()
+                tensor = rec.pinned_host.clone()
+            elif rec.host_blob is not None:
+                tensor = self.codec_engine.decompress(rec.host_blob, device="cpu")
+            else:
+                tensor = self._materialize_record(rec, rec.device_str)
+        else:
+            tensor = self._materialize_record(rec, rec.device_str)
         self._release_storage_payload(rec)
         self.zone_used[src_tier] = max(0, self.zone_used[src_tier] - rec.physical_bytes)
 
@@ -327,6 +410,67 @@ class UnifiedMemoryController:
             self.demotions += 1
         else:
             self.promotions += 1
+        self._enforce_tier_budget(new_rec.tier, exclude_id=tensor_id)
+        return new_rec
+
+    def update_tensor(
+        self,
+        tensor_id: int,
+        tensor: torch.Tensor,
+        *,
+        assume_nonzero: bool = True,
+        compute_event: Optional[Any] = None,
+    ) -> TensorRecord:
+        """In-place update re-using existing slot ID and pinned host backing with zero reallocation."""
+        rec = self._records[tensor_id]
+        if assume_nonzero:
+            rec.metadata.assume_nonzero = True
+        self._prefetched_ready.pop(tensor_id, None)
+
+        nbytes = int(tensor.numel() * tensor.element_size())
+        if (
+            rec.tier == MemoryTier.ZONE3_HOST_RAM
+            and rec.pinned_host is not None
+            and rec.pinned_quant_meta is None
+            and rec.codec_id == CodecId.RAW
+            and nbytes == rec.logical_bytes
+            and self.pressure(MemoryTier.ZONE3_HOST_RAM) < self.codec_engine.cost_model.host_pressure_high
+        ):
+            src = tensor.detach().contiguous()
+            if src.is_cuda and self._d2h_stream is not None:
+                caller_st = torch.cuda.current_stream(src.device)
+                src.record_stream(self._d2h_stream)
+                with torch.cuda.stream(self._d2h_stream):
+                    if rec.h2d_event is not None:
+                        self._d2h_stream.wait_event(rec.h2d_event)
+                    if compute_event is not None:
+                        self._d2h_stream.wait_event(compute_event)
+                    else:
+                        self._d2h_stream.wait_stream(caller_st)
+                    rec.pinned_host.copy_(src, non_blocking=True)
+                    ev = torch.cuda.Event()
+                    ev.record(self._d2h_stream)
+                    rec.d2h_event = ev
+                    rec.h2d_event = None
+                self.d2h_bytes += nbytes
+                self.codec_engine.telemetry.record_pinned_raw(nbytes, cost_bypass=True)
+            else:
+                if rec.h2d_event is not None and torch.cuda.is_available():
+                    rec.h2d_event.synchronize()
+                rec.pinned_host.copy_(src.cpu(), non_blocking=False)
+                rec.d2h_event = None
+                rec.h2d_event = None
+            self.scheduler.record_access(tensor_id)
+            return rec
+
+        src_tier = rec.tier
+        old_phys = rec.physical_bytes
+        self._release_storage_payload(rec)
+        self.zone_used[src_tier] = max(0, self.zone_used[src_tier] - old_phys)
+        new_rec = self._store_in_tier(tensor_id, tensor, rec.metadata, src_tier, compute_event=compute_event)
+        self._records[tensor_id] = new_rec
+        self.zone_used[new_rec.tier] += new_rec.physical_bytes
+        self.scheduler.update_tier(tensor_id, new_rec.tier, new_rec.physical_bytes)
         self._enforce_tier_budget(new_rec.tier, exclude_id=tensor_id)
         return new_rec
 
@@ -418,6 +562,7 @@ class UnifiedMemoryController:
         tensor: torch.Tensor,
         metadata: TensorMetadata,
         tier: MemoryTier,
+        compute_event: Optional[Any] = None,
     ) -> TensorRecord:
         dt_str = str(tensor.dtype).replace("torch.", "")
         shape = tuple(int(s) for s in tensor.shape)
@@ -443,8 +588,42 @@ class UnifiedMemoryController:
             )
 
         if tier == MemoryTier.ZONE2_COMPRESSED_GPU:
+            # On-device quantization eliminates GPU->CPU->GPU roundtrips completely
+            if metadata.allows_lossy:
+                t_dev = tensor.detach()
+                if not t_dev.is_cuda and torch.cuda.is_available():
+                    t_dev = t_dev.to(f"cuda:{self.device_id}")
+                pol = metadata.precision_policy
+                t0 = time.perf_counter()
+                gs = metadata.quant_group_size if pol != PrecisionPolicy.INT8_SYMMETRIC else 0
+                if pol == PrecisionPolicy.NF4_GROUPED and (metadata.is_model_weight or logical_bytes >= 65536):
+                    qt = quantize_nf4(t_dev, group_size=max(2, metadata.quant_group_size))
+                    cid = CodecId.NF4_QUANT
+                elif pol in (PrecisionPolicy.INT8_SYMMETRIC, PrecisionPolicy.INT8_PER_BLOCK) or metadata.is_optimizer_state:
+                    qt = quantize_int8(t_dev, group_size=gs)
+                    cid = CodecId.INT8_QUANT
+                else:
+                    qt = quantize_fp8(t_dev, group_size=0)
+                    cid = CodecId.FP8_QUANT
+                comp_b = qt.compressed_bytes
+                if comp_b < logical_bytes:
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    self.codec_engine.telemetry.record_gpu_quant(cid, logical_bytes, comp_b, dt_ms)
+                    return TensorRecord(
+                        tensor_id=tensor_id,
+                        metadata=metadata,
+                        tier=MemoryTier.ZONE2_COMPRESSED_GPU,
+                        codec_id=cid,
+                        logical_bytes=logical_bytes,
+                        physical_bytes=comp_b,
+                        shape=shape,
+                        dtype_str=dt_str,
+                        device_str=str(t_dev.device),
+                        gpu_quant=qt,
+                    )
+
             # Prefer libvramx GPU hardware BDI for lossless buffers when Runtime is provided
-            if metadata.lossless_required and self.vramx_runtime is not None:
+            if metadata.lossless_required and self.vramx_runtime is not None and logical_bytes >= 4096:
                 from . import allocate
 
                 vb = allocate(self.vramx_runtime, shape, dtype=tensor.dtype, hint="auto")
@@ -461,59 +640,150 @@ class UnifiedMemoryController:
                     device_str=dev_str,
                     vramx_buf=vb,
                 )
-            blob = self.codec_engine.compress(tensor, metadata, MemoryTier.ZONE2_COMPRESSED_GPU)
-            if blob.codec_id in (CodecId.INT8_QUANT, CodecId.FP8_QUANT, CodecId.NF4_QUANT):
-                # Store quantized payload + scales directly on GPU
-                q_t = self._quant_tensor_from_blob(blob, device=dev_str if torch.cuda.is_available() else "cpu")
+
+            t_gpu = tensor.detach()
+            if not t_gpu.is_cuda and torch.cuda.is_available():
+                t_gpu = t_gpu.to(f"cuda:{self.device_id}")
+            if not metadata.assume_nonzero and logical_bytes >= self.codec_engine.min_compress_bytes and bool((t_gpu == 0).all().item()):
+                self.codec_engine.telemetry.record_gpu_quant(CodecId.ZERO_PAGE, logical_bytes, 0, 0.0)
                 return TensorRecord(
                     tensor_id=tensor_id,
                     metadata=metadata,
                     tier=MemoryTier.ZONE2_COMPRESSED_GPU,
-                    codec_id=blob.codec_id,
+                    codec_id=CodecId.ZERO_PAGE,
                     logical_bytes=logical_bytes,
-                    physical_bytes=blob.compressed_bytes,
+                    physical_bytes=0,
                     shape=shape,
                     dtype_str=dt_str,
-                    device_str=dev_str,
-                    gpu_quant=q_t,
+                    device_str=str(t_gpu.device),
                 )
-            t_gpu = tensor.detach()
-            if not t_gpu.is_cuda and torch.cuda.is_available():
-                t_gpu = t_gpu.to(f"cuda:{self.device_id}")
             return TensorRecord(
                 tensor_id=tensor_id,
                 metadata=metadata,
                 tier=MemoryTier.ZONE2_COMPRESSED_GPU,
-                codec_id=blob.codec_id,
+                codec_id=CodecId.RAW,
                 logical_bytes=logical_bytes,
-                physical_bytes=blob.compressed_bytes if blob.codec_id == CodecId.ZERO_PAGE else logical_bytes,
+                physical_bytes=logical_bytes,
                 shape=shape,
                 dtype_str=dt_str,
                 device_str=str(t_gpu.device),
-                gpu_tensor=None if blob.codec_id == CodecId.ZERO_PAGE else t_gpu,
+                gpu_tensor=t_gpu,
+            )
+
+        if tier == MemoryTier.ZONE3_HOST_RAM:
+            t_p = self.pressure(MemoryTier.ZONE3_HOST_RAM)
+            chosen_codec, _ = self.codec_engine.choose_codec(tensor, metadata, MemoryTier.ZONE3_HOST_RAM, tier_pressure=t_p)
+            if chosen_codec == CodecId.RAW and logical_bytes > 0:
+                t0 = time.perf_counter()
+                backing = self.pinned_pool.acquire(logical_bytes, wait_on_stream=self._d2h_stream)
+                host_view = backing[:logical_bytes].view(tensor.dtype).view(shape)
+                src = tensor.detach().contiguous()
+                ev = None
+                if src.is_cuda and self._d2h_stream is not None:
+                    caller_st = torch.cuda.current_stream(src.device)
+                    src.record_stream(self._d2h_stream)
+                    with torch.cuda.stream(self._d2h_stream):
+                        if compute_event is not None:
+                            self._d2h_stream.wait_event(compute_event)
+                        else:
+                            self._d2h_stream.wait_stream(caller_st)
+                        host_view.copy_(src, non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record(self._d2h_stream)
+                    self.d2h_bytes += logical_bytes
+                else:
+                    host_view.copy_(src.cpu() if src.is_cuda else src, non_blocking=False)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                self.codec_engine.telemetry.record_pinned_raw(logical_bytes, dt_ms=dt_ms, cost_bypass=True)
+                return TensorRecord(
+                    tensor_id=tensor_id,
+                    metadata=metadata,
+                    tier=MemoryTier.ZONE3_HOST_RAM,
+                    codec_id=CodecId.RAW,
+                    logical_bytes=logical_bytes,
+                    physical_bytes=logical_bytes,
+                    shape=shape,
+                    dtype_str=dt_str,
+                    device_str=dev_str,
+                    pinned_host=host_view,
+                    pinned_backing=backing,
+                    d2h_event=ev,
+                )
+
+            # Fast pinned host storage for quantized FP8/INT8 tensors (both qdata & scales live in pinned backing)
+            if chosen_codec in (CodecId.FP8_QUANT, CodecId.INT8_QUANT) and tensor.is_cuda:
+                t0 = time.perf_counter()
+                src_dev = tensor.detach()
+                gs = metadata.quant_group_size if metadata.precision_policy != PrecisionPolicy.INT8_SYMMETRIC else 0
+                qt = (
+                    quantize_int8(src_dev, group_size=gs)
+                    if chosen_codec == CodecId.INT8_QUANT
+                    else quantize_fp8(src_dev, group_size=0)
+                )
+                comp_b = qt.compressed_bytes
+                if comp_b < logical_bytes:
+                    qbytes = int(qt.qdata.numel() * qt.qdata.element_size())
+                    s_off = ((qbytes + 7) // 8) * 8
+                    sbytes = int(qt.scales.numel() * qt.scales.element_size())
+                    backing = self.pinned_pool.acquire(s_off + sbytes, wait_on_stream=self._d2h_stream)
+                    q_host = backing[:qbytes].view(qt.qdata.dtype).view(qt.qdata.shape)
+                    s_host = backing[s_off : s_off + sbytes].view(qt.scales.dtype).view(qt.scales.shape)
+                    ev = None
+                    if self._d2h_stream is not None:
+                        caller_st = torch.cuda.current_stream(src_dev.device)
+                        qt.qdata.record_stream(self._d2h_stream)
+                        qt.scales.record_stream(self._d2h_stream)
+                        with torch.cuda.stream(self._d2h_stream):
+                            self._d2h_stream.wait_stream(caller_st)
+                            q_host.copy_(qt.qdata, non_blocking=True)
+                            s_host.copy_(qt.scales, non_blocking=True)
+                            ev = torch.cuda.Event()
+                            ev.record(self._d2h_stream)
+                    else:
+                        q_host.copy_(qt.qdata.cpu())
+                        s_host.copy_(qt.scales.cpu())
+                    self.d2h_bytes += comp_b
+                    dt_ms = (time.perf_counter() - t0) * 1000.0
+                    self.codec_engine.telemetry.record_gpu_quant(chosen_codec, logical_bytes, comp_b, dt_ms)
+                    return TensorRecord(
+                        tensor_id=tensor_id,
+                        metadata=metadata,
+                        tier=MemoryTier.ZONE3_HOST_RAM,
+                        codec_id=chosen_codec,
+                        logical_bytes=logical_bytes,
+                        physical_bytes=comp_b,
+                        shape=shape,
+                        dtype_str=dt_str,
+                        device_str=dev_str,
+                        pinned_host=q_host,
+                        pinned_backing=backing,
+                        pinned_quant_meta=qt.meta,
+                        pinned_scales=s_host,
+                        d2h_event=ev,
+                    )
+
+            if tensor.is_cuda:
+                self.d2h_bytes += logical_bytes
+            blob = self.codec_engine.compress(tensor, metadata, MemoryTier.ZONE3_HOST_RAM, force_codec=chosen_codec, tier_pressure=t_p)
+            return TensorRecord(
+                tensor_id=tensor_id,
+                metadata=metadata,
+                tier=MemoryTier.ZONE3_HOST_RAM,
+                codec_id=blob.codec_id,
+                logical_bytes=logical_bytes,
+                physical_bytes=blob.compressed_bytes,
+                shape=shape,
+                dtype_str=dt_str,
+                device_str=dev_str,
+                host_blob=blob,
             )
 
         if tensor.is_cuda:
             self.d2h_bytes += logical_bytes
 
-        if tier == MemoryTier.ZONE3_HOST_RAM:
-            blob = self.codec_engine.compress(tensor, metadata, MemoryTier.ZONE3_HOST_RAM)
-            return TensorRecord(
-                tensor_id=tensor_id,
-                metadata=metadata,
-                tier=MemoryTier.ZONE3_HOST_RAM,
-                codec_id=blob.codec_id,
-                logical_bytes=logical_bytes,
-                physical_bytes=blob.compressed_bytes,
-                shape=shape,
-                dtype_str=dt_str,
-                device_str=dev_str,
-                host_blob=blob,
-            )
-
         # Zone 4 SSD: respect min_ssd_bytes to avoid write amplification on tiny blobs
         if logical_bytes < self.min_ssd_bytes:
-            blob = self.codec_engine.compress(tensor, metadata, MemoryTier.ZONE3_HOST_RAM)
+            blob = self.codec_engine.compress(tensor, metadata, MemoryTier.ZONE3_HOST_RAM, tier_pressure=self.pressure(MemoryTier.ZONE3_HOST_RAM))
             return TensorRecord(
                 tensor_id=tensor_id,
                 metadata=metadata,
@@ -527,7 +797,7 @@ class UnifiedMemoryController:
                 host_blob=blob,
             )
 
-        blob = self.codec_engine.compress(tensor, metadata, MemoryTier.ZONE4_SSD)
+        blob = self.codec_engine.compress(tensor, metadata, MemoryTier.ZONE4_SSD, tier_pressure=self.pressure(MemoryTier.ZONE4_SSD))
         entry = self.disk_store.write_blob(blob)
         return TensorRecord(
             tensor_id=tensor_id,
@@ -574,11 +844,55 @@ class UnifiedMemoryController:
             assert rec.gpu_tensor is not None
             return rec.gpu_tensor if str(rec.gpu_tensor.device) == target_device else rec.gpu_tensor.to(target_device)
 
-        if rec.tier == MemoryTier.ZONE3_HOST_RAM and rec.host_blob is not None:
-            out = self.codec_engine.decompress(rec.host_blob, device=target_device)
-            if "cuda" in target_device:
-                self.h2d_bytes += rec.physical_bytes
-            return out
+        if rec.tier == MemoryTier.ZONE3_HOST_RAM:
+            if rec.pinned_quant_meta is not None and rec.pinned_host is not None and rec.pinned_scales is not None:
+                t0 = time.perf_counter()
+                if "cuda" in target_device and torch.cuda.is_available():
+                    st = torch.cuda.current_stream(target_device)
+                    if rec.d2h_event is not None:
+                        st.wait_event(rec.d2h_event)
+                    qd = torch.empty(rec.pinned_host.shape, dtype=rec.pinned_host.dtype, device=target_device)
+                    sc = torch.empty(rec.pinned_scales.shape, dtype=rec.pinned_scales.dtype, device=target_device)
+                    qd.copy_(rec.pinned_host, non_blocking=True)
+                    sc.copy_(rec.pinned_scales, non_blocking=True)
+                    qt = QuantizedTensor(qdata=qd, scales=sc, meta=rec.pinned_quant_meta)
+                    out = dequantize_int8(qt) if rec.codec_id == CodecId.INT8_QUANT else dequantize_fp8(qt)
+                    h2d_ev = torch.cuda.Event()
+                    h2d_ev.record(st)
+                    rec.h2d_event = h2d_ev
+                    self.h2d_bytes += rec.physical_bytes
+                else:
+                    if rec.d2h_event is not None and torch.cuda.is_available():
+                        rec.d2h_event.synchronize()
+                    qt = QuantizedTensor(qdata=rec.pinned_host.clone(), scales=rec.pinned_scales.clone(), meta=rec.pinned_quant_meta)
+                    out = dequantize_int8(qt) if rec.codec_id == CodecId.INT8_QUANT else dequantize_fp8(qt)
+                self.codec_engine.telemetry.decompress_calls += 1
+                self.codec_engine.telemetry.decompress_ms += (time.perf_counter() - t0) * 1000.0
+                return out
+            if rec.pinned_host is not None:
+                t0 = time.perf_counter()
+                if "cuda" in target_device and torch.cuda.is_available():
+                    st = torch.cuda.current_stream(target_device)
+                    if rec.d2h_event is not None:
+                        st.wait_event(rec.d2h_event)
+                    out = torch.empty(rec.shape, dtype=rec.pinned_host.dtype, device=target_device)
+                    out.copy_(rec.pinned_host, non_blocking=True)
+                    h2d_ev = torch.cuda.Event()
+                    h2d_ev.record(st)
+                    rec.h2d_event = h2d_ev
+                    self.h2d_bytes += rec.logical_bytes
+                else:
+                    if rec.d2h_event is not None and torch.cuda.is_available():
+                        rec.d2h_event.synchronize()
+                    out = rec.pinned_host.clone()
+                self.codec_engine.telemetry.decompress_calls += 1
+                self.codec_engine.telemetry.decompress_ms += (time.perf_counter() - t0) * 1000.0
+                return out
+            if rec.host_blob is not None:
+                out = self.codec_engine.decompress(rec.host_blob, device=target_device)
+                if "cuda" in target_device:
+                    self.h2d_bytes += rec.physical_bytes
+                return out
 
         if rec.tier == MemoryTier.ZONE4_SSD and rec.disk_entry is not None:
             blob = self.disk_store.read_frame(rec.disk_entry)
@@ -596,6 +910,15 @@ class UnifiedMemoryController:
             rec.vramx_buf.free()
             rec.vramx_buf = None
         rec.host_blob = None
+        if rec.pinned_backing is not None:
+            ready = rec.h2d_event or rec.d2h_event
+            self.pinned_pool.release(rec.pinned_backing, ready_event=ready)
+            rec.pinned_backing = None
+            rec.pinned_host = None
+            rec.pinned_quant_meta = None
+            rec.pinned_scales = None
+            rec.d2h_event = None
+            rec.h2d_event = None
         if rec.disk_entry is not None:
             self.disk_store.free_entry(rec.disk_entry)
             rec.disk_entry = None
@@ -636,6 +959,7 @@ class UnifiedMemoryController:
     def close(self) -> None:
         for tid in list(self._records.keys()):
             self.free_tensor(tid)
+        self.pinned_pool.clear()
         self.disk_store.close()
 
     def __enter__(self) -> "UnifiedMemoryController":
