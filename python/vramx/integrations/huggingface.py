@@ -15,8 +15,10 @@ from __future__ import annotations
 import contextlib
 import gc
 import json
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -25,6 +27,18 @@ from ..controller import UnifiedMemoryController
 from ..kv_cache import PagedKVCache
 from ..metadata import MemoryTier, PrecisionPolicy, TensorMetadata, TensorRole, infer_role_from_name
 from ..training import ai_saved_tensors_hooks
+
+
+@dataclass
+class _ResidencyGroup:
+    name: str
+    role: TensorRole
+    dtype: torch.dtype
+    shape: Tuple[int, ...]
+    is_buffer: bool
+    objs: List[Any]
+    tid: Optional[int] = None
+    saved_version: int = -1
 
 
 def _import_transformers():
@@ -226,6 +240,12 @@ class VramxDynamicCache(Cache):
         if self._owns_controller:
             self.controller.close()
 
+    def suspend_to_tier(self, target_tier: MemoryTier = MemoryTier.ZONE3_HOST_RAM) -> Dict[str, Any]:
+        return self.paged_kv.suspend_to_tier(target_tier)
+
+    def restore_from_suspend(self, device: Optional[str] = None) -> Dict[str, Any]:
+        return self.paged_kv.restore_from_suspend(device=device)
+
 
 def _dev_idx(dev: Union[str, torch.device]) -> int:
     s = str(dev)
@@ -279,6 +299,10 @@ class VramxHFAdapter:
         self.activation_min_bytes = int(activation_min_bytes)
         self.weight_offload = bool(weight_offload)
         self.last_kv_cache: Optional[Cache] = None
+        self._tracked_kv_caches: List[VramxDynamicCache] = []
+        self._residency_groups: List[_ResidencyGroup] = []
+        self.is_suspended: bool = False
+        self._cached_num_parameters: int = int(sum(p.numel() for p in self.model.parameters()))
         self._weight_handles: List[Tuple[nn.Parameter, int, str]] = []
         self._hook_handles: List[Any] = []
 
@@ -286,6 +310,7 @@ class VramxHFAdapter:
             self._install_weight_offloading()
         else:
             self.model.to(self.device)
+        self._cached_num_parameters = self._compute_num_parameters()
 
     def _find_decoder_layers(self) -> Optional[nn.ModuleList]:
         for attr_chain in (("model", "layers"), ("transformer", "h"), ("gpt_neox", "layers"), ("layers",)):
@@ -356,14 +381,15 @@ class VramxHFAdapter:
             self._hook_handles.append(layer.register_forward_hook(_post_fwd))
 
     def ensure_weights_materialized(self) -> None:
+        if self.is_suspended:
+            self.resume()
         if not self._weight_handles or self.controller is None:
             return
         for p_ref, tid_ref, _ in self._weight_handles:
             if p_ref.data.numel() == 0 or str(p_ref.device) != self.device:
                 p_ref.data = self.controller.get_tensor(tid_ref, device=self.device)
 
-    @property
-    def num_parameters(self) -> int:
+    def _compute_num_parameters(self) -> int:
         if self._weight_handles:
             total = 0
             counted = set()
@@ -383,11 +409,371 @@ class VramxHFAdapter:
             return total
         return int(sum(p.numel() for p in self.model.parameters()))
 
+    @property
+    def num_parameters(self) -> int:
+        if self.is_suspended and self._cached_num_parameters > 0:
+            return self._cached_num_parameters
+        if self._residency_groups:
+            total = 0
+            counted = set()
+            for grp in self._residency_groups:
+                if grp.is_buffer:
+                    continue
+                n = 1
+                for d in grp.shape:
+                    n *= int(d)
+                total += n * len({id(o) for o in grp.objs})
+                for o in grp.objs:
+                    counted.add(id(o))
+            for p in self.model.parameters():
+                if id(p) not in counted:
+                    total += p.numel()
+            if total > 0:
+                return total
+        return self._compute_num_parameters()
+
+    def register_kv_cache(self, cache: Optional[Cache]) -> None:
+        if isinstance(cache, VramxDynamicCache) and not cache.paged_kv._closed:
+            if all(existing is not cache for existing in self._tracked_kv_caches):
+                self._tracked_kv_caches.append(cache)
+
+    def _active_kv_caches(self, extra: Optional[Sequence[Cache]] = None) -> List[VramxDynamicCache]:
+        out: List[VramxDynamicCache] = []
+        seen: set[int] = set()
+        candidates: List[Any] = list(self._tracked_kv_caches)
+        if self.last_kv_cache is not None:
+            candidates.append(self.last_kv_cache)
+        if extra is not None:
+            candidates.extend(extra)
+        self._tracked_kv_caches = [
+            c for c in self._tracked_kv_caches if not c.paged_kv._closed
+        ]
+        for c in candidates:
+            if isinstance(c, VramxDynamicCache) and not c.paged_kv._closed and id(c) not in seen:
+                seen.add(id(c))
+                out.append(c)
+        return out
+
+    def _build_residency_groups(self) -> List[_ResidencyGroup]:
+        groups: List[_ResidencyGroup] = []
+        storage_map: Dict[Tuple[Any, ...], _ResidencyGroup] = {}
+        seen_obj_ids: set[int] = set()
+        offloaded_param_ids = {id(p) for p, _, _ in self._weight_handles}
+
+        def _collect(named_items: Iterable[Tuple[str, Any]], *, is_buffer: bool) -> None:
+            for name, obj in named_items:
+                if id(obj) in seen_obj_ids:
+                    continue
+                seen_obj_ids.add(id(obj))
+                if not is_buffer and id(obj) in offloaded_param_ids:
+                    continue
+                t = obj.data
+                if t.numel() == 0:
+                    continue
+                key = (
+                    is_buffer,
+                    int(t.untyped_storage().data_ptr()),
+                    int(t.untyped_storage().nbytes()),
+                    tuple(int(s) for s in t.shape),
+                    tuple(int(s) for s in t.stride()),
+                    int(t.storage_offset()),
+                    t.dtype,
+                )
+                grp = storage_map.get(key)
+                if grp is None:
+                    role = TensorRole.GENERIC if is_buffer else infer_role_from_name(name, TensorRole.WEIGHT)
+                    grp = _ResidencyGroup(
+                        name=name,
+                        role=role,
+                        dtype=t.dtype,
+                        shape=tuple(int(s) for s in t.shape),
+                        is_buffer=is_buffer,
+                        objs=[obj],
+                    )
+                    storage_map[key] = grp
+                    groups.append(grp)
+                else:
+                    grp.objs.append(obj)
+
+        _collect(self.model.named_parameters(remove_duplicate=False), is_buffer=False)
+        _collect(self.model.named_buffers(remove_duplicate=False), is_buffer=True)
+        return groups
+
+    def suspend(
+        self,
+        target_tier: MemoryTier = MemoryTier.ZONE3_HOST_RAM,
+        *,
+        kv_caches: Optional[Sequence[Cache]] = None,
+        release_cuda_cache: bool = True,
+    ) -> Dict[str, Any]:
+        """Transactionally suspend weights, buffers, and tracked KV caches to Host RAM or SSD."""
+        if not self.enabled or self.controller is None:
+            raise RuntimeError("VramxHFAdapter.suspend() requires enabled=True and an active controller")
+        if target_tier not in (MemoryTier.ZONE3_HOST_RAM, MemoryTier.ZONE4_SSD):
+            raise ValueError(f"suspend target_tier must be Zone 3 or Zone 4, got {target_tier}")
+        if self.is_suspended:
+            return {"already_suspended": True, "suspend_ms": 0.0}
+
+        if torch.cuda.is_available() and "cuda" in self.device:
+            torch.cuda.synchronize(self.device)
+        t0 = time.perf_counter()
+
+        before_d2h = int(self.controller.d2h_bytes)
+        before_ssd_w = int(self.controller.disk_store.write_bytes)
+        before_ssd_w_ops = int(self.controller.disk_store.write_ops)
+
+        if not self._residency_groups:
+            self._residency_groups = self._build_residency_groups()
+
+        weight_logical = 0
+        moved_handles: List[Tuple[int, MemoryTier]] = []
+        moved_groups: List[Tuple[_ResidencyGroup, bool, MemoryTier, int]] = []
+        suspended_caches: List[VramxDynamicCache] = []
+
+        try:
+            # Suspend offloaded layer handles if weight_offload=True
+            for _, tid_ref, _ in self._weight_handles:
+                rec = self.controller._records.get(tid_ref)
+                if rec is not None:
+                    old_tier = rec.tier
+                    weight_logical += rec.logical_bytes
+                    self.controller.unpin(tid_ref)
+                    self.controller.move_to_tier(tid_ref, target_tier)
+                    moved_handles.append((tid_ref, old_tier))
+
+            # Suspend full-residency parameter and buffer groups
+            for grp in self._residency_groups:
+                rep = grp.objs[0]
+                t = rep.data
+                t_bytes = int(t.numel() * t.element_size()) if t.numel() > 0 else 0
+                if grp.tid is None:
+                    meta = TensorMetadata(
+                        role=grp.role,
+                        lossless_required=True,
+                        precision_policy=PrecisionPolicy.LOSSLESS_STRICT,
+                        dtype_str=str(grp.dtype).replace("torch.", ""),
+                        shape=grp.shape,
+                        name=grp.name,
+                    )
+                    grp.tid = self.controller.put_tensor(
+                        t,
+                        metadata=meta,
+                        preferred_tier=target_tier,
+                        allow_lossy=False,
+                        pin=False,
+                    )
+                    moved_groups.append((grp, True, MemoryTier.ZONE1_HOT_GPU, -1))
+                else:
+                    rec = self.controller._records.get(grp.tid)
+                    old_tier = rec.tier if rec is not None else MemoryTier.ZONE1_HOT_GPU
+                    old_ver = grp.saved_version
+                    self.controller.unpin(grp.tid)
+                    gpu_ptr = rec.gpu_tensor.data_ptr() if (rec is not None and rec.gpu_tensor is not None) else None
+                    if t.numel() > 0 and (int(getattr(t, "_version", -1)) != grp.saved_version or gpu_ptr != t.data_ptr()):
+                        self.controller.update_tensor(grp.tid, t)
+                    self.controller.move_to_tier(grp.tid, target_tier)
+                    moved_groups.append((grp, False, old_tier, old_ver))
+                weight_logical += t_bytes
+                grp.saved_version = -1
+                for obj in grp.objs:
+                    obj.data = torch.empty((0,), dtype=grp.dtype, device="cpu")
+                del t
+
+            # Suspend tracked VramxDynamicCache / PagedKVCache instances
+            kv_logical = 0
+            kv_blocks_evicted = 0
+            kv_tails_evicted = 0
+            for cache in self._active_kv_caches(extra=kv_caches):
+                res = cache.paged_kv.suspend_to_tier(target_tier)
+                suspended_caches.append(cache)
+                kv_logical += int(res["kv_logical_bytes_evicted"])
+                kv_blocks_evicted += int(res["kv_blocks_evicted"])
+                kv_tails_evicted += int(res["kv_tails_evicted"])
+
+            if torch.cuda.is_available() and "cuda" in self.device:
+                if self.controller._d2h_stream is not None:
+                    self.controller._d2h_stream.synchronize()
+                torch.cuda.synchronize(self.device)
+            gc.collect()
+            if release_cuda_cache and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.is_suspended = True
+            return {
+                "already_suspended": False,
+                "target_tier": target_tier.value,
+                "suspend_ms": dt_ms,
+                "weight_logical_bytes": weight_logical,
+                "kv_logical_bytes": kv_logical,
+                "kv_blocks_evicted": kv_blocks_evicted,
+                "kv_tails_evicted": kv_tails_evicted,
+                "d2h_bytes_delta": int(self.controller.d2h_bytes) - before_d2h,
+                "ssd_write_bytes_delta": int(self.controller.disk_store.write_bytes) - before_ssd_w,
+                "ssd_write_ops_delta": int(self.controller.disk_store.write_ops) - before_ssd_w_ops,
+            }
+        except Exception:
+            for cache in reversed(suspended_caches):
+                try:
+                    cache.paged_kv.restore_from_suspend(device=self.device)
+                except Exception:
+                    pass
+            is_cuda_dev = ("cuda" in self.device) and torch.cuda.is_available()
+            for grp, was_new_tid, old_tier, old_ver in reversed(moved_groups):
+                if grp.tid is None:
+                    continue
+                try:
+                    if was_new_tid or not is_cuda_dev:
+                        t_back = self.controller.get_tensor(grp.tid, device=self.device)
+                        for obj in grp.objs:
+                            obj.data = t_back
+                        grp.saved_version = int(getattr(t_back, "_version", 0))
+                        self.controller.free_tensor(grp.tid)
+                        grp.tid = None
+                    else:
+                        self.controller.pin(grp.tid)
+                        rec_back = self.controller.move_to_tier(grp.tid, old_tier)
+                        t_back = rec_back.gpu_tensor if rec_back.gpu_tensor is not None else self.controller.get_tensor(grp.tid, device=self.device)
+                        for obj in grp.objs:
+                            obj.data = t_back
+                        grp.saved_version = int(getattr(t_back, "_version", old_ver))
+                except Exception:
+                    pass
+            for tid_ref, old_tier in reversed(moved_handles):
+                try:
+                    self.controller.move_to_tier(tid_ref, old_tier)
+                except Exception:
+                    pass
+            self.is_suspended = False
+            raise
+
+    def resume(
+        self,
+        *,
+        device: Optional[str] = None,
+        kv_caches: Optional[Sequence[Cache]] = None,
+        release_offload_copy: bool = True,
+    ) -> Dict[str, Any]:
+        """Transactionally restore suspended model weights, buffers, and KV caches back to `device`."""
+        if not self.enabled or self.controller is None:
+            raise RuntimeError("VramxHFAdapter.resume() requires enabled=True and an active controller")
+        prev_dev = self.device
+        target_dev = str(device or self.device)
+        if not self.is_suspended:
+            return {"already_active": True, "restore_ms": 0.0}
+
+        t0 = time.perf_counter()
+        before_h2d = int(self.controller.h2d_bytes)
+        before_ssd_r = int(self.controller.disk_store.read_bytes)
+        before_ssd_r_ops = int(self.controller.disk_store.read_ops)
+        is_cuda_target = ("cuda" in target_dev) and torch.cuda.is_available()
+
+        restored_groups = 0
+        weight_logical = 0
+        moved_groups: List[Tuple[_ResidencyGroup, MemoryTier, bool]] = []
+        cpu_bound_groups: List[_ResidencyGroup] = []
+        restored_caches: List[Tuple[VramxDynamicCache, MemoryTier]] = []
+
+        try:
+            for grp in self._residency_groups:
+                if grp.tid is None:
+                    continue
+                rec_pre = self.controller._records.get(grp.tid)
+                pre_tier = rec_pre.tier if rec_pre is not None else MemoryTier.ZONE3_HOST_RAM
+
+                if is_cuda_target and release_offload_copy:
+                    # Pin BEFORE moving back to Zone 1 so earlier layers aren't auto-evicted under tight Zone 1 budgets
+                    self.controller.pin(grp.tid)
+                    rec = self.controller.move_to_tier(grp.tid, MemoryTier.ZONE1_HOT_GPU)
+                    moved_groups.append((grp, pre_tier, True))
+                    restored_t = rec.gpu_tensor
+                    if restored_t is None or str(restored_t.device) != target_dev:
+                        restored_t = self.controller.get_tensor(grp.tid, device=target_dev)
+                else:
+                    restored_t = self.controller.get_tensor(grp.tid, device=target_dev)
+                    if is_cuda_target:
+                        moved_groups.append((grp, pre_tier, False))
+                    else:
+                        cpu_bound_groups.append(grp)
+                assert restored_t is not None
+                grp.saved_version = int(getattr(restored_t, "_version", 0))
+                weight_logical += int(restored_t.numel() * restored_t.element_size())
+                for obj in grp.objs:
+                    obj.data = restored_t
+                restored_groups += 1
+
+            kv_blocks_restored = 0
+            kv_tails_restored = 0
+            fallback_kv_tier = moved_groups[0][1] if moved_groups else MemoryTier.ZONE3_HOST_RAM
+            for cache in self._active_kv_caches(extra=kv_caches):
+                res = cache.paged_kv.restore_from_suspend(device=target_dev)
+                restored_caches.append((cache, fallback_kv_tier))
+                kv_blocks_restored += int(res["kv_blocks_restored"])
+                kv_tails_restored += int(res["kv_tails_restored"])
+
+            if is_cuda_target:
+                torch.cuda.synchronize(target_dev)
+
+            # Commit CPU fallback release only after every group and cache restored cleanly
+            if not is_cuda_target and release_offload_copy:
+                for grp in cpu_bound_groups:
+                    if grp.tid is not None:
+                        self.controller.free_tensor(grp.tid)
+                        grp.tid = None
+
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self.device = target_dev
+            self.is_suspended = False
+            return {
+                "already_active": False,
+                "restore_ms": dt_ms,
+                "restored_groups": restored_groups,
+                "weight_logical_bytes": weight_logical,
+                "kv_blocks_restored": kv_blocks_restored,
+                "kv_tails_restored": kv_tails_restored,
+                "h2d_bytes_delta": int(self.controller.h2d_bytes) - before_h2d,
+                "ssd_read_bytes_delta": int(self.controller.disk_store.read_bytes) - before_ssd_r,
+                "ssd_read_ops_delta": int(self.controller.disk_store.read_ops) - before_ssd_r_ops,
+            }
+        except Exception:
+            for cache, kv_tier in reversed(restored_caches):
+                try:
+                    cache.paged_kv.suspend_to_tier(kv_tier)
+                except Exception:
+                    try:
+                        cache.paged_kv.suspend_to_tier(MemoryTier.ZONE3_HOST_RAM)
+                    except Exception:
+                        pass
+            for grp in reversed(cpu_bound_groups):
+                grp.saved_version = -1
+                for obj in grp.objs:
+                    obj.data = torch.empty((0,), dtype=grp.dtype, device="cpu")
+            for grp, pre_tier, moved_tier in reversed(moved_groups):
+                if grp.tid is not None:
+                    self.controller.unpin(grp.tid)
+                    if moved_tier:
+                        try:
+                            self.controller.move_to_tier(grp.tid, pre_tier)
+                        except Exception:
+                            try:
+                                self.controller.move_to_tier(grp.tid, MemoryTier.ZONE3_HOST_RAM)
+                            except Exception:
+                                pass
+                grp.saved_version = -1
+                for obj in grp.objs:
+                    obj.data = torch.empty((0,), dtype=grp.dtype, device="cpu")
+            self.device = prev_dev
+            self.is_suspended = True
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            raise
+
     def make_kv_cache(self) -> Cache:
         n_layers = int(getattr(getattr(self.model, "config", None), "num_hidden_layers", 0))
         if not self.enabled or self.controller is None:
             return DynamicCache()
-        return VramxDynamicCache(
+        cache = VramxDynamicCache(
             num_layers=n_layers,
             controller=self.controller,
             block_size=self.kv_block_size,
@@ -397,8 +783,12 @@ class VramxHFAdapter:
             allow_lossy_warm_cold=self.allow_lossy_kv,
             device=self.device,
         )
+        self.register_kv_cache(cache)
+        return cache
 
     def forward(self, *args: Any, **kwargs: Any) -> Any:
+        if self.is_suspended:
+            self.resume()
         if self.enabled and self.controller is not None and torch.is_grad_enabled() and self.model.training:
             with ai_saved_tensors_hooks(
                 self.controller,
@@ -420,6 +810,8 @@ class VramxHFAdapter:
         use_vramx_cache: bool = True,
         **kwargs: Any,
     ) -> Any:
+        if self.is_suspended:
+            self.resume(kv_caches=[kv_cache] if kv_cache is not None else None)
         if "use_cache" not in kwargs:
             kwargs["use_cache"] = True
         cache = kv_cache
@@ -428,6 +820,7 @@ class VramxHFAdapter:
                 cache = self.make_kv_cache()
             else:
                 cache = DynamicCache()
+        self.register_kv_cache(cache)
         if cache is not None and "past_key_values" not in kwargs and "cache" not in kwargs:
             kwargs["cache" if hasattr(self.model, "config") and int(str(_tf.__version__).split(".")[0]) >= 5 else "past_key_values"] = cache
         out = self.model.generate(*args, **kwargs)
@@ -533,13 +926,23 @@ class VramxHFAdapter:
             with contextlib.suppress(Exception):
                 h.remove()
         self._hook_handles.clear()
+        for cache in list(self._tracked_kv_caches):
+            with contextlib.suppress(Exception):
+                cache.paged_kv.close()
+        self._tracked_kv_caches.clear()
         if isinstance(self.last_kv_cache, VramxDynamicCache):
             self.last_kv_cache.close()
-            self.last_kv_cache = None
+        self.last_kv_cache = None
         if self.controller is not None:
             for _, tid, _ in self._weight_handles:
                 self.controller.free_tensor(tid)
+            for grp in self._residency_groups:
+                if grp.tid is not None:
+                    self.controller.free_tensor(grp.tid)
+                    grp.tid = None
         self._weight_handles.clear()
+        self._residency_groups.clear()
+        self.is_suspended = False
         if self._owns_controller and self.controller is not None:
             self.controller.close()
         self.controller = None

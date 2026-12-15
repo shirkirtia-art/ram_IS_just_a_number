@@ -54,6 +54,10 @@ class PagedKVCache:
         self._blocks: List[List[KVBlockRef]] = [[] for _ in range(self.num_layers)]
         self._tail_k: List[Optional[torch.Tensor]] = [None] * self.num_layers
         self._tail_v: List[Optional[torch.Tensor]] = [None] * self.num_layers
+        self._suspended_tails: Dict[int, Tuple[int, int]] = {}
+        self._pre_suspend_tiers: Dict[Tuple[int, int], MemoryTier] = {}
+        self.is_suspended: bool = False
+        self._closed: bool = False
         self.seq_len_per_layer: List[int] = [0] * self.num_layers
 
     @property
@@ -387,6 +391,196 @@ class PagedKVCache:
             self.prefetch_layer(layer_idx + 1)
         return torch.cat(ks, dim=2), torch.cat(vs, dim=2)
 
+    def suspend_to_tier(self, target_tier: MemoryTier = MemoryTier.ZONE3_HOST_RAM) -> Dict[str, Any]:
+        """Transactionally evict GPU-resident KV blocks and partial tail buffers to `target_tier`."""
+        if target_tier not in (MemoryTier.ZONE3_HOST_RAM, MemoryTier.ZONE4_SSD):
+            raise ValueError(f"KV suspend target_tier must be Zone 3 or Zone 4, got {target_tier}")
+        moved_blocks = 0
+        moved_tails = 0
+        logical_moved = 0
+        tier_order = {
+            MemoryTier.ZONE1_HOT_GPU: 0,
+            MemoryTier.ZONE2_COMPRESSED_GPU: 1,
+            MemoryTier.ZONE3_HOST_RAM: 2,
+            MemoryTier.ZONE4_SSD: 3,
+        }
+        prev_suspended = self.is_suspended
+        added_pre_tiers: List[Tuple[int, int]] = []
+        moved_block_tids: List[Tuple[Any, bool, MemoryTier]] = []  # (blk, is_key, old_tier)
+        migrated_susp_tail_tids: List[Tuple[int, bool, MemoryTier]] = []
+        new_tail_layers: List[int] = []
+
+        try:
+            for l_idx in range(self.num_layers):
+                for blk in self._blocks[l_idx]:
+                    key = (l_idx, blk.block_idx)
+                    if key not in self._pre_suspend_tiers:
+                        self._pre_suspend_tiers[key] = blk.tier
+                        added_pre_tiers.append(key)
+                    k_rec = self.controller._records.get(blk.k_tid)
+                    v_rec = self.controller._records.get(blk.v_tid)
+                    k_old = k_rec.tier if k_rec is not None else blk.tier
+                    v_old = v_rec.tier if v_rec is not None else blk.tier
+                    moved_any = False
+                    if k_rec is not None and tier_order[k_old] < tier_order[target_tier]:
+                        logical_moved += k_rec.logical_bytes
+                        self.controller.unpin(blk.k_tid)
+                        self.controller.move_to_tier(blk.k_tid, target_tier)
+                        moved_block_tids.append((blk, True, k_old))
+                        moved_any = True
+                    if v_rec is not None and tier_order[v_old] < tier_order[target_tier]:
+                        logical_moved += v_rec.logical_bytes
+                        self.controller.unpin(blk.v_tid)
+                        self.controller.move_to_tier(blk.v_tid, target_tier)
+                        moved_block_tids.append((blk, False, v_old))
+                        moved_any = True
+                    if moved_any:
+                        blk.tier = self.controller._records[blk.k_tid].tier
+                        moved_blocks += 1
+
+                tk = self._tail_k[l_idx]
+                tv = self._tail_v[l_idx]
+                if tk is not None and tv is not None and l_idx not in self._suspended_tails:
+                    k_meta = TensorMetadata(
+                        role=TensorRole.KV_CACHE,
+                        lossless_required=True,
+                        precision_policy=PrecisionPolicy.LOSSLESS_STRICT,
+                        dtype_str=str(tk.dtype).replace("torch.", ""),
+                        shape=tuple(int(s) for s in tk.shape),
+                        layer_idx=l_idx,
+                        is_recent_token=True,
+                    )
+                    v_meta = TensorMetadata(
+                        role=TensorRole.KV_CACHE,
+                        lossless_required=True,
+                        precision_policy=PrecisionPolicy.LOSSLESS_STRICT,
+                        dtype_str=str(tv.dtype).replace("torch.", ""),
+                        shape=tuple(int(s) for s in tv.shape),
+                        layer_idx=l_idx,
+                        is_recent_token=True,
+                    )
+                    logical_moved += int(tk.numel() * tk.element_size() + tv.numel() * tv.element_size())
+                    k_tid = self.controller.put_tensor(tk, metadata=k_meta, preferred_tier=target_tier, allow_lossy=False)
+                    try:
+                        v_tid = self.controller.put_tensor(tv, metadata=v_meta, preferred_tier=target_tier, allow_lossy=False)
+                    except Exception:
+                        self.controller.free_tensor(k_tid)
+                        raise
+                    self._suspended_tails[l_idx] = (k_tid, v_tid)
+                    self._tail_k[l_idx] = None
+                    self._tail_v[l_idx] = None
+                    new_tail_layers.append(l_idx)
+                    moved_tails += 1
+                elif l_idx in self._suspended_tails:
+                    k_tid, v_tid = self._suspended_tails[l_idx]
+                    kr = self.controller._records.get(k_tid)
+                    vr = self.controller._records.get(v_tid)
+                    if kr is not None and tier_order[kr.tier] < tier_order[target_tier]:
+                        old_k = kr.tier
+                        self.controller.move_to_tier(k_tid, target_tier)
+                        migrated_susp_tail_tids.append((k_tid, True, old_k))
+                    if vr is not None and tier_order[vr.tier] < tier_order[target_tier]:
+                        old_v = vr.tier
+                        self.controller.move_to_tier(v_tid, target_tier)
+                        migrated_susp_tail_tids.append((v_tid, False, old_v))
+            self.is_suspended = True
+            return {
+                "kv_blocks_evicted": moved_blocks,
+                "kv_tails_evicted": moved_tails,
+                "kv_logical_bytes_evicted": logical_moved,
+            }
+        except Exception:
+            for l_idx in reversed(new_tail_layers):
+                kt, vt = self._suspended_tails.pop(l_idx)
+                try:
+                    self._tail_k[l_idx] = self.controller.get_tensor(kt, device=self.device)
+                    self._tail_v[l_idx] = self.controller.get_tensor(vt, device=self.device)
+                finally:
+                    self.controller.free_tensor(kt)
+                    self.controller.free_tensor(vt)
+            for tid, _, old_tier in reversed(migrated_susp_tail_tids):
+                try:
+                    self.controller.move_to_tier(tid, old_tier)
+                except Exception:
+                    pass
+            for blk, is_key, old_tier in reversed(moved_block_tids):
+                tid = blk.k_tid if is_key else blk.v_tid
+                try:
+                    self.controller.move_to_tier(tid, old_tier)
+                    if is_key:
+                        blk.tier = old_tier
+                except Exception:
+                    pass
+            for key in added_pre_tiers:
+                self._pre_suspend_tiers.pop(key, None)
+            self.is_suspended = prev_suspended
+            raise
+
+    def restore_from_suspend(self, device: Optional[str] = None) -> Dict[str, Any]:
+        """Transactionally restore suspended KV tails and hot/warm KV blocks back to `device`."""
+        prev_dev = self.device
+        target_dev = str(device or self.device)
+        is_cuda_target = ("cuda" in target_dev) and torch.cuda.is_available()
+        restored_blocks = 0
+        restored_tails = 0
+        restored_tail_layers: List[int] = []
+        moved_block_tids: List[Tuple[Any, bool, MemoryTier, MemoryTier]] = []  # (blk, is_key, susp_tier, orig_tier)
+
+        try:
+            for l_idx in range(self.num_layers):
+                if l_idx in self._suspended_tails:
+                    k_tid, v_tid = self._suspended_tails[l_idx]
+                    self._tail_k[l_idx] = self.controller.get_tensor(k_tid, device=target_dev)
+                    self._tail_v[l_idx] = self.controller.get_tensor(v_tid, device=target_dev)
+                    restored_tail_layers.append(l_idx)
+                    restored_tails += 1
+
+                if is_cuda_target:
+                    for blk in self._blocks[l_idx]:
+                        orig_tier = self._pre_suspend_tiers.get((l_idx, blk.block_idx))
+                        if orig_tier in (MemoryTier.ZONE1_HOT_GPU, MemoryTier.ZONE2_COMPRESSED_GPU) and blk.tier != orig_tier:
+                            susp_tier = blk.tier
+                            self.controller.pin(blk.k_tid)
+                            self.controller.move_to_tier(blk.k_tid, orig_tier)
+                            moved_block_tids.append((blk, True, susp_tier, orig_tier))
+                            self.controller.pin(blk.v_tid)
+                            self.controller.move_to_tier(blk.v_tid, orig_tier)
+                            moved_block_tids.append((blk, False, susp_tier, orig_tier))
+                            blk.tier = self.controller._records[blk.k_tid].tier
+                            restored_blocks += 1
+
+            # Commit: release suspended tail controller slots, unpin blocks, and clear saved tiers
+            for l_idx in restored_tail_layers:
+                k_tid, v_tid = self._suspended_tails.pop(l_idx)
+                self.controller.free_tensor(k_tid)
+                self.controller.free_tensor(v_tid)
+            for blk, is_key, _, _ in moved_block_tids:
+                self.controller.unpin(blk.k_tid if is_key else blk.v_tid)
+            self._pre_suspend_tiers.clear()
+            self.device = target_dev
+            self.is_suspended = False
+            return {"kv_blocks_restored": restored_blocks, "kv_tails_restored": restored_tails}
+        except Exception:
+            for l_idx in restored_tail_layers:
+                self._tail_k[l_idx] = None
+                self._tail_v[l_idx] = None
+            for blk, is_key, susp_tier, _ in reversed(moved_block_tids):
+                tid = blk.k_tid if is_key else blk.v_tid
+                self.controller.unpin(tid)
+                try:
+                    self.controller.move_to_tier(tid, susp_tier)
+                    if is_key:
+                        blk.tier = susp_tier
+                except Exception:
+                    try:
+                        self.controller.move_to_tier(tid, MemoryTier.ZONE3_HOST_RAM)
+                        if is_key:
+                            blk.tier = MemoryTier.ZONE3_HOST_RAM
+                    except Exception:
+                        pass
+            self.device = prev_dev
+            raise
+
     def ensure_layer(self, layer_idx: int) -> None:
         while self.num_layers <= layer_idx:
             self._blocks.append([])
@@ -402,6 +596,13 @@ class PagedKVCache:
             self.controller.free_tensor(blk.k_tid)
             self.controller.free_tensor(blk.v_tid)
         self._blocks[layer_idx].clear()
+        if layer_idx in self._suspended_tails:
+            k_tid, v_tid = self._suspended_tails.pop(layer_idx)
+            self.controller.free_tensor(k_tid)
+            self.controller.free_tensor(v_tid)
+        for k in list(self._pre_suspend_tiers.keys()):
+            if k[0] == layer_idx:
+                self._pre_suspend_tiers.pop(k, None)
         self._tail_k[layer_idx] = None
         self._tail_v[layer_idx] = None
         self.seq_len_per_layer[layer_idx] = 0
@@ -433,11 +634,19 @@ class PagedKVCache:
         return counts
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         for layer_blks in self._blocks:
             for blk in layer_blks:
                 self.controller.free_tensor(blk.k_tid)
                 self.controller.free_tensor(blk.v_tid)
             layer_blks.clear()
+        for k_tid, v_tid in self._suspended_tails.values():
+            self.controller.free_tensor(k_tid)
+            self.controller.free_tensor(v_tid)
+        self._suspended_tails.clear()
+        self._pre_suspend_tiers.clear()
         self._tail_k = [None] * self.num_layers
         self._tail_v = [None] * self.num_layers
         self.seq_len_per_layer = [0] * self.num_layers

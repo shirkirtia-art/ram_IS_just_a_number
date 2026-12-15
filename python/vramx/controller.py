@@ -78,12 +78,19 @@ class PinnedHostPool:
         sz = int(backing.numel())
         with self._lock:
             if self._cached_bytes + sz > self.max_cached_bytes:
+                if ready_event is not None and torch.cuda.is_available():
+                    ready_event.synchronize()
                 return
             self._buckets.setdefault(sz, []).append((backing, ready_event))
             self._cached_bytes += sz
 
     def clear(self) -> None:
         with self._lock:
+            if torch.cuda.is_available():
+                for lst in self._buckets.values():
+                    for _, ev in lst:
+                        if ev is not None:
+                            ev.synchronize()
             self._buckets.clear()
             self._cached_bytes = 0
 
@@ -999,17 +1006,28 @@ class UnifiedMemoryController:
                 self.codec_engine.telemetry.decompress_calls += 1
                 self.codec_engine.telemetry.decompress_ms += (time.perf_counter() - t0) * 1000.0
                 return out
-            if rec.host_blob is not None:
-                out = self.codec_engine.decompress(rec.host_blob, device=target_device)
-                if "cuda" in target_device:
+        if rec.tier == MemoryTier.ZONE3_HOST_RAM and rec.host_blob is not None:
+            blob = rec.host_blob
+            out = self.codec_engine.decompress(blob, device=target_device)
+            if "cuda" in target_device:
+                if blob.codec_id == CodecId.ZERO_PAGE:
+                    pass
+                elif blob.codec_id in (CodecId.INT8_QUANT, CodecId.FP8_QUANT, CodecId.NF4_QUANT):
                     self.h2d_bytes += rec.physical_bytes
-                return out
+                else:
+                    self.h2d_bytes += blob.original_bytes
+            return out
 
         if rec.tier == MemoryTier.ZONE4_SSD and rec.disk_entry is not None:
             blob = self.disk_store.read_frame(rec.disk_entry)
             out = self.codec_engine.decompress(blob, device=target_device)
             if "cuda" in target_device:
-                self.h2d_bytes += rec.physical_bytes
+                if blob.codec_id == CodecId.ZERO_PAGE:
+                    pass
+                elif blob.codec_id in (CodecId.INT8_QUANT, CodecId.FP8_QUANT, CodecId.NF4_QUANT):
+                    self.h2d_bytes += blob.compressed_bytes
+                else:
+                    self.h2d_bytes += blob.original_bytes
             return out
 
         raise RuntimeError(f"Corrupt TensorRecord state for tensor_id={rec.tensor_id} in tier={rec.tier}")
@@ -1049,6 +1067,9 @@ class UnifiedMemoryController:
             "overall_ratio": float(total_logical) / max(1.0, float(total_physical)),
             "zone_used_bytes": {t.value: int(self.zone_used[t]) for t in MemoryTier},
             "zone_pressure": {t.value: round(self.pressure(t), 4) for t in MemoryTier},
+            "pinned_pool_cached_bytes": int(self.pinned_pool._cached_bytes),
+            "pinned_pool_allocs": int(self.pinned_pool.allocs),
+            "pinned_pool_reuses": int(self.pinned_pool.reuses),
             "role_logical_bytes": role_bytes,
             "promotions": self.promotions,
             "demotions": self.demotions,

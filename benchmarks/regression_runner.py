@@ -773,11 +773,12 @@ def main(argv: List[str] | None = None) -> int:
     p.add_argument("--require-3-0-studies", action="store_true", help="Enforce Study 3/4/6 real HF, lifecycle & leak gates")
     p.add_argument("--require-clean", action="store_true", help="Fail if any executable code/test files have uncommitted changes")
     p.add_argument("--verify-report", action="store_true", help="Verify saved regression_report.json matches current source tree SHA-256")
+    p.add_argument("--report-out", type=Path, default=REPORT_PATH, help="Destination JSON path for generated/verified regression report")
     p.add_argument("--update-baseline", action="store_true", help="Save latest result as the new regression baseline")
     args = p.parse_args(argv)
 
     if args.verify_report:
-        return _verify_saved_report()
+        return _verify_saved_report(report_path=args.report_out)
 
     env = dict(os.environ)
     env["PYTHONPATH"] = str(ROOT / "python")
@@ -821,7 +822,7 @@ def main(argv: List[str] | None = None) -> int:
         require_3_0_studies=args.require_3_0_studies or args.run_all,
         require_clean=args.require_clean,
     )
-    REPORT_PATH.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    args.report_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     return int(report["exit_code"])
 
