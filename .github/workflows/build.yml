@@ -2,7 +2,7 @@ name: CUDA Build & Portability CI
 
 on:
   push:
-    branches: [ main, "feat/**" ]
+    branches: [ main, "feat/**", "feature/**" ]
   pull_request:
     branches: [ main ]
 
@@ -16,7 +16,8 @@ jobs:
       - name: Install CUDA Toolkit 12.6 (nvcc + nvrtc + cudart)
         uses: Jimver/cuda-toolkit@v0.2.26
         with:
-          cuda: "12.6.0"
+          cuda: '12.6.0'
+          method: 'network'
           sub-packages: '["nvcc", "nvrtc", "cudart", "cuda-driver-dev"]'
 
       - name: Inspect toolchain

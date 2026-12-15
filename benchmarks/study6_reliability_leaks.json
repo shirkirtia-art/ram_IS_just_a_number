@@ -1,0 +1,29 @@
+{
+  "status": "VERIFIED",
+  "runtime_cycles": 12,
+  "kv_cycles": 20,
+  "train_steps": 80,
+  "hf_reload_cycles_tested": true,
+  "hf_cycles": 2,
+  "gpu_alloc_baseline_mib": 16.25,
+  "gpu_alloc_after_cleanup_mib": 16.25,
+  "gpu_alloc_leak_mib": 0.0,
+  "gpu_reserved_baseline_mib": 20.0,
+  "gpu_reserved_after_cleanup_mib": 20.0,
+  "cuda_external_free_delta_mib": 2.0,
+  "mid_run_gpu_alloc_series_mib": [
+    19.534,
+    19.534,
+    19.534
+  ],
+  "host_rss_baseline_mib": 1881.4,
+  "host_rss_after_cleanup_mib": 2167.14,
+  "host_rss_growth_mib": 285.75,
+  "open_fd_baseline": 45,
+  "open_fd_after_cleanup": 45,
+  "open_fd_leak": 0,
+  "dangling_ssd_swap_files": 0,
+  "ssd_write_bytes": 34910403,
+  "ssd_read_bytes": 11636640,
+  "ssd_write_amplification": 0.462
+}

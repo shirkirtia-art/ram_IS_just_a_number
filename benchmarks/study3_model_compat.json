@@ -1,0 +1,372 @@
+{
+  "device": "cuda:0",
+  "ecosystem_packages": {
+    "transformers": {
+      "installed": true,
+      "usable": true,
+      "version": "5.27.1"
+    },
+    "safetensors": {
+      "installed": true,
+      "usable": true,
+      "version": "0.8.0"
+    },
+    "huggingface_hub": {
+      "installed": true,
+      "usable": true,
+      "version": "2.7.0"
+    },
+    "tokenizers": {
+      "installed": true,
+      "usable": true,
+      "version": "0.23.3"
+    },
+    "torchvision": {
+      "installed": true,
+      "usable": false,
+      "detail": "RuntimeError: operator torchvision::nms does not exist"
+    }
+  },
+  "huggingface_transformers_status": "VERIFIED across 2/2 real Hugging Face CausalLM models (AutoModelForCausalLM + DynamicCache + SafeTensors).",
+  "huggingface_models": [
+    {
+      "model_id": "HuggingFaceTB/SmolLM2-135M",
+      "architecture": "LlamaForCausalLM",
+      "dtype": "float16",
+      "params_millions": 134.52,
+      "native_baseline": {
+        "peak_vram_mib": 336.09,
+        "short_ppl": 311.6951,
+        "long_ppl": 1.4997,
+        "first_token_ms": {
+          "median": 13.52,
+          "p95": 14.199,
+          "std": 0.33,
+          "min": 13.481,
+          "max": 14.199
+        },
+        "decode_tok_s": {
+          "median": 79.3,
+          "p95": 82.695,
+          "std": 2.195,
+          "min": 77.386,
+          "max": 82.695
+        }
+      },
+      "vramx_modes": [
+        {
+          "mode": "lossless_z2_z3",
+          "param_count_match": true,
+          "short_logits_cos_sim": 1.0,
+          "long_logits_cos_sim": 1.0,
+          "short_logit_kl": 0.0,
+          "long_logit_kl": 0.0,
+          "short_ppl_native": 311.6951,
+          "short_ppl_vramx": 311.6927,
+          "long_ppl_native": 1.4997,
+          "long_ppl_vramx": 1.4997,
+          "short_gen_token_match": "24/24",
+          "multi_turn_token_match": "24/24",
+          "long_gen_token_match": "16/16",
+          "first_token_ms": {
+            "median": 16.436,
+            "p95": 17.319,
+            "std": 0.423,
+            "min": 16.407,
+            "max": 17.319
+          },
+          "decode_tok_s": {
+            "median": 74.697,
+            "p95": 75.035,
+            "std": 0.39,
+            "min": 74.094,
+            "max": 75.035
+          },
+          "peak_vram_mib": 329.6,
+          "long_kv_logical_mib": 11.58,
+          "long_kv_physical_mib": 11.58,
+          "long_kv_compression_ratio": 1.0,
+          "long_kv_tier_blocks": {
+            "zone1_hot_gpu": 60,
+            "zone2_compressed_gpu": 240,
+            "zone3_host_ram": 660,
+            "zone4_ssd": 0
+          },
+          "safetensors_ckpt_max_logit_diff": 0.0,
+          "post_close_alloc_delta_mib": 0.006
+        },
+        {
+          "mode": "optin_fp8_kv",
+          "param_count_match": true,
+          "short_logits_cos_sim": 1.0,
+          "long_logits_cos_sim": 1.0,
+          "short_logit_kl": 0.0,
+          "long_logit_kl": 0.0,
+          "short_ppl_native": 311.6951,
+          "short_ppl_vramx": 311.6927,
+          "long_ppl_native": 1.4997,
+          "long_ppl_vramx": 1.4997,
+          "short_gen_token_match": "22/24",
+          "multi_turn_token_match": "22/24",
+          "long_gen_token_match": "16/16",
+          "first_token_ms": {
+            "median": 16.469,
+            "p95": 17.154,
+            "std": 0.328,
+            "min": 16.448,
+            "max": 17.154
+          },
+          "decode_tok_s": {
+            "median": 67.025,
+            "p95": 69.417,
+            "std": 1.272,
+            "min": 66.493,
+            "max": 69.417
+          },
+          "peak_vram_mib": 328.56,
+          "long_kv_logical_mib": 11.58,
+          "long_kv_physical_mib": 6.31,
+          "long_kv_compression_ratio": 1.83,
+          "long_kv_tier_blocks": {
+            "zone1_hot_gpu": 60,
+            "zone2_compressed_gpu": 240,
+            "zone3_host_ram": 660,
+            "zone4_ssd": 0
+          },
+          "safetensors_ckpt_max_logit_diff": 0.0,
+          "post_close_alloc_delta_mib": 0.006
+        },
+        {
+          "mode": "lossless_weight_offload",
+          "param_count_match": true,
+          "short_logits_cos_sim": 1.0,
+          "long_logits_cos_sim": 1.0,
+          "short_logit_kl": 0.0,
+          "long_logit_kl": 0.0,
+          "short_ppl_native": 311.6951,
+          "short_ppl_vramx": 311.6927,
+          "long_ppl_native": 1.4997,
+          "long_ppl_vramx": 1.4997,
+          "short_gen_token_match": "24/24",
+          "multi_turn_token_match": "24/24",
+          "long_gen_token_match": "16/16",
+          "first_token_ms": {
+            "median": 89.931,
+            "p95": 89.992,
+            "std": 0.636,
+            "min": 88.613,
+            "max": 89.992
+          },
+          "decode_tok_s": {
+            "median": 10.637,
+            "p95": 10.747,
+            "std": 0.088,
+            "min": 10.531,
+            "max": 10.747
+          },
+          "peak_vram_mib": 133.43,
+          "long_kv_logical_mib": 11.58,
+          "long_kv_physical_mib": 11.58,
+          "long_kv_compression_ratio": 1.0,
+          "long_kv_tier_blocks": {
+            "zone1_hot_gpu": 60,
+            "zone2_compressed_gpu": 240,
+            "zone3_host_ram": 660,
+            "zone4_ssd": 0
+          },
+          "safetensors_ckpt_max_logit_diff": 0.0,
+          "post_close_alloc_delta_mib": 0.006
+        }
+      ],
+      "status": "VERIFIED"
+    },
+    {
+      "model_id": "Qwen/Qwen2.5-0.5B",
+      "architecture": "Qwen2ForCausalLM",
+      "dtype": "float16",
+      "params_millions": 494.03,
+      "native_baseline": {
+        "peak_vram_mib": 1140.36,
+        "short_ppl": 372.263,
+        "long_ppl": 1.5066,
+        "first_token_ms": {
+          "median": 14.948,
+          "p95": 15.044,
+          "std": 0.053,
+          "min": 14.922,
+          "max": 15.044
+        },
+        "decode_tok_s": {
+          "median": 84.489,
+          "p95": 84.574,
+          "std": 0.057,
+          "min": 84.437,
+          "max": 84.574
+        }
+      },
+      "vramx_modes": [
+        {
+          "mode": "lossless_z2_z3",
+          "param_count_match": true,
+          "short_logits_cos_sim": 1.0,
+          "long_logits_cos_sim": 1.0,
+          "short_logit_kl": 0.0,
+          "long_logit_kl": 0.0,
+          "short_ppl_native": 372.263,
+          "short_ppl_vramx": 372.2518,
+          "long_ppl_native": 1.5066,
+          "long_ppl_vramx": 1.5066,
+          "short_gen_token_match": "24/24",
+          "multi_turn_token_match": "24/24",
+          "long_gen_token_match": "16/16",
+          "first_token_ms": {
+            "median": 15.831,
+            "p95": 16.539,
+            "std": 0.484,
+            "min": 15.36,
+            "max": 16.539
+          },
+          "decode_tok_s": {
+            "median": 82.106,
+            "p95": 82.175,
+            "std": 0.061,
+            "min": 82.026,
+            "max": 82.175
+          },
+          "peak_vram_mib": 1136.02,
+          "long_kv_logical_mib": 6.18,
+          "long_kv_physical_mib": 6.18,
+          "long_kv_compression_ratio": 1.0,
+          "long_kv_tier_blocks": {
+            "zone1_hot_gpu": 48,
+            "zone2_compressed_gpu": 192,
+            "zone3_host_ram": 528,
+            "zone4_ssd": 0
+          },
+          "safetensors_ckpt_max_logit_diff": 0.0,
+          "post_close_alloc_delta_mib": 0.006
+        },
+        {
+          "mode": "optin_fp8_kv",
+          "param_count_match": true,
+          "short_logits_cos_sim": 1.0,
+          "long_logits_cos_sim": 1.0,
+          "short_logit_kl": 0.0,
+          "long_logit_kl": 0.0,
+          "short_ppl_native": 372.263,
+          "short_ppl_vramx": 372.2518,
+          "long_ppl_native": 1.5066,
+          "long_ppl_vramx": 1.5066,
+          "short_gen_token_match": "24/24",
+          "multi_turn_token_match": "24/24",
+          "long_gen_token_match": "16/16",
+          "first_token_ms": {
+            "median": 15.383,
+            "p95": 15.941,
+            "std": 0.275,
+            "min": 15.335,
+            "max": 15.941
+          },
+          "decode_tok_s": {
+            "median": 82.295,
+            "p95": 82.329,
+            "std": 0.089,
+            "min": 82.126,
+            "max": 82.329
+          },
+          "peak_vram_mib": 1135.46,
+          "long_kv_logical_mib": 6.18,
+          "long_kv_physical_mib": 3.37,
+          "long_kv_compression_ratio": 1.83,
+          "long_kv_tier_blocks": {
+            "zone1_hot_gpu": 48,
+            "zone2_compressed_gpu": 192,
+            "zone3_host_ram": 528,
+            "zone4_ssd": 0
+          },
+          "safetensors_ckpt_max_logit_diff": 0.0,
+          "post_close_alloc_delta_mib": 0.006
+        },
+        {
+          "mode": "lossless_weight_offload",
+          "param_count_match": true,
+          "short_logits_cos_sim": 1.0,
+          "long_logits_cos_sim": 1.0,
+          "short_logit_kl": 0.0,
+          "long_logit_kl": 0.0,
+          "short_ppl_native": 372.263,
+          "short_ppl_vramx": 372.2518,
+          "long_ppl_native": 1.5066,
+          "long_ppl_vramx": 1.5066,
+          "short_gen_token_match": "24/24",
+          "multi_turn_token_match": "24/24",
+          "long_gen_token_match": "16/16",
+          "first_token_ms": {
+            "median": 227.672,
+            "p95": 229.359,
+            "std": 0.902,
+            "min": 227.28,
+            "max": 229.359
+          },
+          "decode_tok_s": {
+            "median": 4.482,
+            "p95": 4.487,
+            "std": 0.007,
+            "min": 4.471,
+            "max": 4.487
+          },
+          "peak_vram_mib": 474.62,
+          "long_kv_logical_mib": 6.18,
+          "long_kv_physical_mib": 6.18,
+          "long_kv_compression_ratio": 1.0,
+          "long_kv_tier_blocks": {
+            "zone1_hot_gpu": 48,
+            "zone2_compressed_gpu": 192,
+            "zone3_host_ram": 528,
+            "zone4_ssd": 0
+          },
+          "safetensors_ckpt_max_logit_diff": 0.0,
+          "post_close_alloc_delta_mib": 0.006
+        }
+      ],
+      "status": "VERIFIED"
+    }
+  ],
+  "verified_pytorch_architectures": [
+    {
+      "model": "PurePyTorchResNet (Conv+BN+Skip)",
+      "params_millions": 2.41,
+      "forward_passed": true,
+      "autograd_passed": true,
+      "step0_grad_rel_l2": 0.0,
+      "loss_diff": 0.0,
+      "max_param_diff_vs_native": 0.0,
+      "post_train_eval_diff": 0.0,
+      "checkpoint_restore_diff": 0.0,
+      "status": "VERIFIED"
+    },
+    {
+      "model": "nn.TransformerEncoder (4L MHA)",
+      "params_millions": 3.23,
+      "forward_passed": true,
+      "autograd_passed": true,
+      "step0_grad_rel_l2": 0.0,
+      "loss_diff": 0.0,
+      "max_param_diff_vs_native": 0.0,
+      "post_train_eval_diff": 0.0,
+      "checkpoint_restore_diff": 0.0,
+      "status": "VERIFIED"
+    },
+    {
+      "model": "PyTorch OffloadedCausalDecoder (4L GQA)",
+      "params_millions": 3.02,
+      "forward_passed": true,
+      "autograd_passed": true,
+      "generation_passed": true,
+      "kv_cache_tokens": 64,
+      "decode_tok_s": 916.4,
+      "checkpoint_restore_passed": true,
+      "status": "VERIFIED"
+    }
+  ]
+}

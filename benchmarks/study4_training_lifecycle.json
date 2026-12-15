@@ -1,0 +1,354 @@
+{
+  "device": "cuda:0",
+  "phase9_resnet_investigation": {
+    "root_cause": "Two mechanisms accounted for the 2.0 ResNet delta: (1) Controller/codec offloading flattened transposed weight tensors like `(256, 10)` stride `(1, 256)` via `.contiguous()` without restoring `orig_stride`, flipping cuBLAS GEMM layout and introducing `1.305e-4` step-0 gradient diff; (2) `PagedAdamW` previously used `mul_(beta1).add_(grad)` instead of PyTorch `_single_tensor_adam`'s `lerp_(grad, 1-beta1)`, amplifying 1-ULP diffs over `eps=1e-8` to `~2.98e-3` parameter drift. With both fixed (`preserve_stride=True`, `lerp_`), `step0_grad_rel_l2 == 0.0` and `step3_max_param_diff == 0.0` against deterministic native PyTorch `AdamW(foreach=False)`.",
+    "experiments": [
+      {
+        "experiment": "1_reproduced_legacy_no_stride_restore",
+        "cudnn_deterministic": true,
+        "native_foreach": false,
+        "preserve_stride": false,
+        "step0_grad_rel_l2": 0.000130477,
+        "step3_max_param_diff": 0.0034236,
+        "step3_loss_diff": 9.872e-05
+      },
+      {
+        "experiment": "2_fixed_stride_vs_native_single_tensor",
+        "cudnn_deterministic": true,
+        "native_foreach": false,
+        "preserve_stride": true,
+        "step0_grad_rel_l2": 0.0,
+        "step3_max_param_diff": 0.0,
+        "step3_loss_diff": 0.0
+      },
+      {
+        "experiment": "3_fixed_stride_vs_native_foreach_true",
+        "cudnn_deterministic": true,
+        "native_foreach": true,
+        "preserve_stride": true,
+        "step0_grad_rel_l2": 0.0,
+        "step3_max_param_diff": 0.002415294,
+        "step3_loss_diff": 9.164e-06
+      },
+      {
+        "experiment": "4_fixed_stride_cudnn_nondeterministic",
+        "cudnn_deterministic": false,
+        "native_foreach": true,
+        "preserve_stride": true,
+        "step0_grad_rel_l2": 2.7e-08,
+        "step3_max_param_diff": 0.002957242,
+        "step3_loss_diff": 2.1063e-05
+      }
+    ]
+  },
+  "phase3_multiseed_lifecycle": {
+    "summary": [
+      {
+        "variant": "native_fp32_ref",
+        "seeds": 2,
+        "steps_per_seed": 40,
+        "grad_rel_l2_step0_max": 0.0,
+        "max_loss_curve_diff": 0.0,
+        "max_param_diff": 0.0,
+        "opt_exp_avg_max_diff": 0.0,
+        "logit_kl_vs_native_max": 0.0,
+        "val_ppl_mean": 1.6333,
+        "peak_vram_mib": 84.35,
+        "elapsed_ms_mean": 461.05,
+        "ckpt_size_mib": 0.0,
+        "resume_vs_uninterrupted_loss_diff": 0.0,
+        "resume_vs_uninterrupted_param_diff": 0.0
+      },
+      {
+        "variant": "vramx_lossless",
+        "seeds": 2,
+        "steps_per_seed": 40,
+        "grad_rel_l2_step0_max": 0.0,
+        "max_loss_curve_diff": 0.0,
+        "max_param_diff": 0.0,
+        "opt_exp_avg_max_diff": 0.0,
+        "logit_kl_vs_native_max": 0.0,
+        "val_ppl_mean": 1.6333,
+        "peak_vram_mib": 70.12,
+        "elapsed_ms_mean": 2292.38,
+        "ckpt_size_mib": 0.0,
+        "resume_vs_uninterrupted_loss_diff": 0.0,
+        "resume_vs_uninterrupted_param_diff": 0.0
+      },
+      {
+        "variant": "vramx_lossless_ckpt_resume",
+        "seeds": 2,
+        "steps_per_seed": 40,
+        "grad_rel_l2_step0_max": 0.0,
+        "max_loss_curve_diff": 0.0,
+        "max_param_diff": 0.0,
+        "opt_exp_avg_max_diff": 0.0,
+        "logit_kl_vs_native_max": 0.0,
+        "val_ppl_mean": 1.6333,
+        "peak_vram_mib": 70.15,
+        "elapsed_ms_mean": 2417.93,
+        "ckpt_size_mib": 19.76,
+        "resume_vs_uninterrupted_loss_diff": 0.0,
+        "resume_vs_uninterrupted_param_diff": 0.0
+      },
+      {
+        "variant": "vramx_opt_fp8",
+        "seeds": 2,
+        "steps_per_seed": 40,
+        "grad_rel_l2_step0_max": 0.0,
+        "max_loss_curve_diff": 0.00567032,
+        "max_param_diff": 0.7564566,
+        "opt_exp_avg_max_diff": 0.0021103,
+        "logit_kl_vs_native_max": 0.0002475,
+        "val_ppl_mean": 1.6256,
+        "peak_vram_mib": 63.76,
+        "elapsed_ms_mean": 2664.4,
+        "ckpt_size_mib": 0.0,
+        "resume_vs_uninterrupted_loss_diff": 0.0,
+        "resume_vs_uninterrupted_param_diff": 0.0
+      },
+      {
+        "variant": "vramx_act_fp8_opt_fp8",
+        "seeds": 2,
+        "steps_per_seed": 40,
+        "grad_rel_l2_step0_max": 0.01953829,
+        "max_loss_curve_diff": 0.0050927,
+        "max_param_diff": 0.4044276,
+        "opt_exp_avg_max_diff": 0.0021022,
+        "logit_kl_vs_native_max": 0.0001195,
+        "val_ppl_mean": 1.6267,
+        "peak_vram_mib": 65.26,
+        "elapsed_ms_mean": 3173.66,
+        "ckpt_size_mib": 0.0,
+        "resume_vs_uninterrupted_loss_diff": 0.0,
+        "resume_vs_uninterrupted_param_diff": 0.0
+      },
+      {
+        "variant": "vramx_opt_int8_experimental",
+        "seeds": 2,
+        "steps_per_seed": 40,
+        "grad_rel_l2_step0_max": 0.0,
+        "max_loss_curve_diff": 0.70857847,
+        "max_param_diff": 9.1352797,
+        "opt_exp_avg_max_diff": 0.0107616,
+        "logit_kl_vs_native_max": 0.0333402,
+        "val_ppl_mean": 1.6552,
+        "peak_vram_mib": 63.76,
+        "elapsed_ms_mean": 2743.25,
+        "ckpt_size_mib": 0.0,
+        "resume_vs_uninterrupted_loss_diff": 0.0,
+        "resume_vs_uninterrupted_param_diff": 0.0
+      }
+    ],
+    "per_seed": {
+      "native_fp32_ref": [
+        {
+          "seed": 11,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.0,
+          "max_param_diff": 0.0,
+          "opt_exp_avg_max_diff": 0.0,
+          "logit_kl_vs_native": 0.0,
+          "val_ppl": 1.6505500078201294,
+          "peak_vram_mib": 77.75439453125,
+          "elapsed_ms": 485.20878900035314,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        },
+        {
+          "seed": 29,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.0,
+          "max_param_diff": 0.0,
+          "opt_exp_avg_max_diff": 0.0,
+          "logit_kl_vs_native": 0.0,
+          "val_ppl": 1.616051197052002,
+          "peak_vram_mib": 90.94970703125,
+          "elapsed_ms": 436.8904439998005,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        }
+      ],
+      "vramx_lossless": [
+        {
+          "seed": 11,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.0,
+          "max_param_diff": 0.0,
+          "opt_exp_avg_max_diff": 0.0,
+          "logit_kl_vs_native": 0.0,
+          "val_ppl": 1.6505500078201294,
+          "peak_vram_mib": 70.10302734375,
+          "elapsed_ms": 2328.0203430003894,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        },
+        {
+          "seed": 29,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.0,
+          "max_param_diff": 0.0,
+          "opt_exp_avg_max_diff": 0.0,
+          "logit_kl_vs_native": 0.0,
+          "val_ppl": 1.616051197052002,
+          "peak_vram_mib": 70.13818359375,
+          "elapsed_ms": 2256.746414999725,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        }
+      ],
+      "vramx_lossless_ckpt_resume": [
+        {
+          "seed": 11,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.0,
+          "max_param_diff": 0.0,
+          "opt_exp_avg_max_diff": 0.0,
+          "logit_kl_vs_native": 0.0,
+          "val_ppl": 1.6505500078201294,
+          "peak_vram_mib": 70.15380859375,
+          "elapsed_ms": 2456.8892560000677,
+          "ckpt_size_mib": 19.755172729492188,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        },
+        {
+          "seed": 29,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.0,
+          "max_param_diff": 0.0,
+          "opt_exp_avg_max_diff": 0.0,
+          "logit_kl_vs_native": 0.0,
+          "val_ppl": 1.616051197052002,
+          "peak_vram_mib": 70.15380859375,
+          "elapsed_ms": 2378.974469000241,
+          "ckpt_size_mib": 19.755172729492188,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        }
+      ],
+      "vramx_opt_fp8": [
+        {
+          "seed": 11,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.004378810524940491,
+          "max_param_diff": 0.25381970405578613,
+          "opt_exp_avg_max_diff": 0.002110270783305168,
+          "logit_kl_vs_native": 5.633110413327813e-05,
+          "val_ppl": 1.6437686681747437,
+          "peak_vram_mib": 63.759765625,
+          "elapsed_ms": 2631.257084000026,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        },
+        {
+          "seed": 29,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.005670323967933655,
+          "max_param_diff": 0.7564566135406494,
+          "opt_exp_avg_max_diff": 0.002058662474155426,
+          "logit_kl_vs_native": 0.0002475377405062318,
+          "val_ppl": 1.6074104309082031,
+          "peak_vram_mib": 63.759765625,
+          "elapsed_ms": 2697.5403249998635,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        }
+      ],
+      "vramx_act_fp8_opt_fp8": [
+        {
+          "seed": 11,
+          "step0_grad_rel_l2": 0.019538292513691203,
+          "max_loss_curve_diff": 0.0032975226640701294,
+          "max_param_diff": 0.22306513786315918,
+          "opt_exp_avg_max_diff": 0.0021021999418735504,
+          "logit_kl_vs_native": 5.6334516557399184e-05,
+          "val_ppl": 1.6454392671585083,
+          "peak_vram_mib": 65.2607421875,
+          "elapsed_ms": 3062.398701999882,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        },
+        {
+          "seed": 29,
+          "step0_grad_rel_l2": 0.019301189106830846,
+          "max_loss_curve_diff": 0.005092695355415344,
+          "max_param_diff": 0.40442755818367004,
+          "opt_exp_avg_max_diff": 0.0020938566885888577,
+          "logit_kl_vs_native": 0.00011946224549319595,
+          "val_ppl": 1.6079330444335938,
+          "peak_vram_mib": 65.2607421875,
+          "elapsed_ms": 3284.9280069995075,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        }
+      ],
+      "vramx_opt_int8_experimental": [
+        {
+          "seed": 11,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.7085784673690796,
+          "max_param_diff": 6.3746185302734375,
+          "opt_exp_avg_max_diff": 0.010761568322777748,
+          "logit_kl_vs_native": 0.033340197056531906,
+          "val_ppl": 1.7259801626205444,
+          "peak_vram_mib": 63.759765625,
+          "elapsed_ms": 2614.6087420002004,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        },
+        {
+          "seed": 29,
+          "step0_grad_rel_l2": 0.0,
+          "max_loss_curve_diff": 0.02418804168701172,
+          "max_param_diff": 9.135279655456543,
+          "opt_exp_avg_max_diff": 0.007002712693065405,
+          "logit_kl_vs_native": 0.020661672577261925,
+          "val_ppl": 1.5844134092330933,
+          "peak_vram_mib": 63.759765625,
+          "elapsed_ms": 2871.8958620002013,
+          "ckpt_size_mib": 0.0,
+          "resume_vs_uninterrupted_loss_diff": 0.0,
+          "resume_vs_uninterrupted_param_diff": 0.0
+        }
+      ]
+    }
+  },
+  "phase3_hf_real_model_lifecycle": {
+    "model_id": "HuggingFaceTB/SmolLM2-135M",
+    "dtype": "bfloat16",
+    "status": "VERIFIED",
+    "native_peak_vram_mib": 1175.08,
+    "vramx_peak_vram_mib": 905.34,
+    "vram_saved_mib": 269.74,
+    "uninterrupted_losses": [
+      2.4367,
+      2.33043,
+      2.24305,
+      2.1618,
+      2.1362,
+      2.11709
+    ],
+    "resumed_losses": [
+      2.4367,
+      2.33043,
+      2.24305,
+      2.1618,
+      2.1362,
+      2.11709
+    ],
+    "max_loss_resume_diff": 0.0,
+    "max_weight_resume_diff": 0.0,
+    "resumed_from_step": 3,
+    "checkpoint_size_mib": 773.25
+  }
+}
